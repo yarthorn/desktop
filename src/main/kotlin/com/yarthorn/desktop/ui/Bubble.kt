@@ -71,6 +71,7 @@ import com.yarthorn.messenger.data.formatSize
 import com.yarthorn.messenger.data.senderColorIndex
 import com.yarthorn.messenger.ui.chat.codeBlock
 import com.yarthorn.messenger.ui.chat.isBigEmoji
+import com.yarthorn.messenger.ui.chat.messageText
 import com.yarthorn.messenger.ui.chat.richText
 import com.yarthorn.messenger.ui.chat.splitCode
 import com.yarthorn.messenger.ui.chat.stripStyling
@@ -206,7 +207,7 @@ fun Bubble(ui: Ui, chat: Chat, m: Message, joined: Boolean, tail: Boolean, highl
                 if (file == null && !m.isCall && !big) {
                     // служебные строки в базе по-русски, показываем на языке интерфейса
                     val service = m.text == Xmpp.UNDECRYPTED || m.text == Xmpp.BEFORE_DEVICE
-                    Body(if (service) t(m.text) else m.text, if (service) meta else ink, link, nicks)
+                    Body(if (service) t(m.text) else m.text, if (service) meta else ink, link, nicks, if (m.outgoing) Xmpp.selfName else m.sender ?: chat.contact.name)
                 }
                 if (!media && !voice) Meta(m, meta, bare, Modifier.padding(start = 10.dp).align(Alignment.Bottom))
             }
@@ -278,9 +279,9 @@ fun copyToClipboard(text: String, note: String) {
 /** Текст сообщения: выделяется мышью; код копируется нажатием, блоки кода - в отдельных рамках. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun Body(text: String, ink: Color, link: Color, nicks: List<String>) {
+private fun Body(text: String, ink: Color, link: Color, nicks: List<String>, who: String) {
     val parts = remember(text) { splitCode(text) }
-    val selected = remember(parts) { Selected(parts.map { (code, s) -> if (code) codeBlock(s).second else stripStyling(s) }) }
+    val selected = remember(parts, who) { Selected(parts.map { (code, s) -> if (code) codeBlock(s).second else messageText(s, who, Color.Black, Color.Black).text }) }
     val clipboard = LocalClipboardManager.current
     val restoring = remember(selected, clipboard) {
         object : ClipboardManager by clipboard {
@@ -293,8 +294,8 @@ private fun Body(text: String, ink: Color, link: Color, nicks: List<String>) {
                 parts.forEachIndexed { i, (code, s) ->
                     if (code) CodeBlock(s, ink, link) else {
                         var revealed by remember(text, i) { mutableStateOf(emptySet<Int>()) }
-                        val shown = remember(s, ink, link, revealed, nicks) {
-                            richText(s, ink, link, nicks, revealed, { copyToClipboard(it, t("Код скопирован")) }) { revealed = revealed + it }
+                        val shown = remember(s, who, ink, link, revealed, nicks) {
+                            messageText(s, who, ink, link, nicks, revealed, { copyToClipboard(it, t("Код скопирован")) }) { revealed = revealed + it }
                         }
                         Text(shown, color = ink, fontSize = 15.sp, lineHeight = 20.5.sp)
                     }

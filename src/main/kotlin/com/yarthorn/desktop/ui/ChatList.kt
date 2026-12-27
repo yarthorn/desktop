@@ -65,6 +65,8 @@ import androidx.compose.ui.unit.sp
 import com.yarthorn.messenger.data.AppSettings
 import com.yarthorn.messenger.data.Chat
 import com.yarthorn.messenger.data.SearchHit
+import com.yarthorn.messenger.data.Updates
+import androidx.compose.ui.platform.LocalUriHandler
 import com.yarthorn.messenger.data.formatChatTime
 import com.yarthorn.messenger.ui.chat.stripStyling
 import com.yarthorn.messenger.ui.theme.Tg
@@ -95,6 +97,20 @@ fun ChatList(
             )
         }
         if (Xmpp.importing && !compact) Text(t("Переношу историю…"), color = c.accent, fontSize = 13.sp, modifier = Modifier.padding(start = 24.dp, bottom = 6.dp))
+        // «Вышла версия 1.1.0»: нажатие открывает страницу выпуска, крестик убирает до следующей версии
+        val fresh = Updates.banner
+        if (fresh != null && !compact) {
+            val uri = LocalUriHandler.current
+            Row(
+                Modifier.padding(start = 12.dp, end = 12.dp, bottom = 8.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(c.pill)
+                    .clickable { runCatching { uri.openUri(Updates.url) } }.padding(start = 14.dp, end = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Ico.SAVE, 18.dp, c.accent)
+                Text(t("Вышла версия %s. Скачать", fresh), color = c.accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f).padding(start = 10.dp))
+                IconBtn(Ico.CLOSE, t("Скрыть"), tint = c.accent, size = 38.dp) { Updates.hide() }
+            }
+        }
         val q = query.trim()
         val archived = Xmpp.chats.filter { it.archived }
         if (archived.isEmpty()) ui.archive = false

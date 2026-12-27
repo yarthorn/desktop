@@ -77,7 +77,7 @@ object BackupWriter {
 
         entry("account.json") { os ->
             os.write(
-                JSONObject().put("jid", account.jid).put("password", account.password).put("name", name)
+                JSONObject().put("jid", account.jid).put("password", account.password.orEmpty()).put("name", name)
                     .put("avatar", avatar?.takeIf { it.exists() }?.let { "avatars/" + it.name }).toString().toByteArray(),
             )
         }

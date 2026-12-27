@@ -52,6 +52,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yarthorn.messenger.data.AppSettings
 import com.yarthorn.messenger.data.Chat
+import com.yarthorn.messenger.data.Updates
+import androidx.compose.ui.platform.LocalUriHandler
 import com.yarthorn.messenger.ui.i18n.I18n
 import com.yarthorn.messenger.data.Omemo
 import com.yarthorn.messenger.ui.theme.ACCENTS
@@ -220,6 +222,14 @@ private fun About() {
         Wordmark(30.dp, Modifier.padding(top = 12.dp))
         Text(t("Версия %s", VERSION), color = c.sub, fontSize = 15.sp)
     }
+    Card {
+        val uri = LocalUriHandler.current
+        val fresh = Updates.found
+        if (fresh != null) MenuRow(Ico.SAVE, t("Скачать версию %s", fresh), color = c.accent, height = 50.dp, sub = t("Откроется страница выпуска. Установите поверх, переписка останется."), onClick = { runCatching { uri.openUri(Updates.url) } })
+        else MenuRow(Ico.SWAP, if (Updates.checking) t("Проверяю…") else t("Проверить обновления"), height = 50.dp, sub = Updates.note, onClick = { Updates.check() })
+        MenuRow(Ico.CLOCK, t("Проверять раз в день"), height = 50.dp, onClick = { Updates.updateAuto(!Updates.auto) }) { Toggle(Updates.auto) }
+    }
+    Hint(t("Проверка идёт через GitHub, он видит ваш IP. Больше ничего не отправляется."), Modifier.padding(horizontal = 6.dp))
     Card {
         SelectionContainer { MenuInfo(Ico.USER, Xmpp.myJid, t("Аккаунт")) }
         SelectionContainer { MenuInfo(Ico.FILE, AppDirs.home.toString(), t("Где лежат данные")) }

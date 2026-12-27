@@ -25,10 +25,15 @@ import com.yarthorn.messenger.data.MessageStatus
 import com.yarthorn.messenger.data.Omemo
 import com.yarthorn.messenger.data.PubSubIq
 import com.yarthorn.messenger.data.SearchHit
+import com.yarthorn.messenger.data.Updates
 import com.yarthorn.messenger.data.VCardIq
 import com.yarthorn.messenger.data.db.AppDatabase
 import com.yarthorn.messenger.data.db.ChatEntity
 import com.yarthorn.messenger.data.db.MessageEntity
+import com.yarthorn.messenger.data.DirectTls
+import com.yarthorn.messenger.data.tellClientState
+import com.yarthorn.messenger.ui.chat.isMeCommand
+import com.yarthorn.messenger.ui.chat.meText
 import com.yarthorn.messenger.data.decodeReactions
 import com.yarthorn.messenger.data.encodeReactions
 import com.yarthorn.messenger.data.xmlEscape
@@ -174,6 +179,15 @@ object Xmpp {
         private set
     fun updateFocused(v: Boolean) { focused = v; updateActive() }
     /** Под блокировкой чат не виден, значит и «прочитано» не отправляем. */
+    /** Окно открыто или идёт звонок. Свёрнуто либо в трее - сервер придерживает мелочи (XEP-0352). */
+    private var clientActive = true
+
+    fun updateClientState(active: Boolean) {
+        clientActive = active
+        val conn = connection ?: return
+        io.launch { tellClientState(conn, active) }
+    }
+
     fun updateActive() { windowActive = focused && !Lock.on && chatShown }
 
     /** Открыта вкладка с чатами. На других вкладках переписки не видно, и читать её рано. */
@@ -214,9 +228,9 @@ object Xmpp {
         ProviderManager.addIQProvider("jingle", JINGLE_NS, RawJingleProvider())
         CallManager.init { connection }
         AppDirs.file("tmp").deleteRecursively()
-        val saved = Account.load()
-        if (saved != null) {
-            myJid = saved.jid
+        val savedJid = Account.jid
+        if (savedJid != null) {
+            myJid = savedJid
             hasAccount = true
             state = ConnState.CONNECTING
         }
@@ -225,10 +239,30 @@ object Xmpp {
             val restored = loadChatsFromDb()
             onMain {
                 chats.addAll(restored)
-                if (saved != null) start(saved.jid, saved.password, firstLogin = false)
+            }
+            if (savedJid == null) return@launch
+            val password = Account.load()?.password
+            onMain {
+                when {
+                    !hasAccount || myJid != savedJid -> Unit // пока ждали хранилище, вышли из аккаунта
+                    password != null -> start(savedJid, password, firstLogin = false)
+                    else -> { // хранилище паролей Linux не открыли - показываем вход, переписка на месте
+                        hasAccount = false
+                        state = ConnState.LOGGED_OUT
+                        lastError = t("Хранилище паролей системы не открылось. Введите пароль ещё раз.")
+                    }
+                }
             }
         }
         watchSleep()
+        Updates.init(VERSION, "yarthorn/desktop", AppSettings::get, AppSettings::put) { onMain(it) }
+        io.launch {
+            while (true) { // программа может работать неделями
+                delay(20_000)
+                onMain { if (hasAccount) Updates.checkDaily() }
+                delay(3_600_000)
+            }
+        }
     }
 
     /** Что забрать из Gajim при входе. */
@@ -308,7 +342,9 @@ object Xmpp {
             while (true) {
                 try {
                     connect(jid, password)
-                    if (firstLogin) Account.save(connection!!.user.asBareJid().toString(), password)
+                    if (firstLogin && !Account.save(connection!!.user.asBareJid().toString(), password)) {
+                        onMain { showToast(t("В системе нет хранилища паролей, поэтому пароль сохранён в файле без шифрования")) }
+                    }
                     return@launch
                 } catch (e: Exception) {
                     if (stopped) return@launch
@@ -338,12 +374,15 @@ object Xmpp {
     }
 
     private fun connect(jid: String, password: String) {
+        DirectTls.install()
+        val sockets = DirectTls.Sockets(JidCreate.bareFrom(jid).domain.toString())
         val config = XMPPTCPConnectionConfiguration.builder()
             .setXmppAddressAndPassword(jid, password)
             .setResource(deviceResource())
             .setSendPresence(true)
+            .setSocketFactory(sockets)
             .build()
-        val conn = XMPPTCPConnection(config)
+        val conn = DirectTls.Connection(config, sockets)
         conn.setUseStreamManagement(true)
         conn.setUseStreamManagementResumption(true)
         conn.replyTimeout = 15_000
@@ -413,6 +452,7 @@ object Xmpp {
                 if (connection !== conn) return // первый вход - ниже, здесь только переподключения
                 onMain { if (!stopped) state = ConnState.ONLINE }
                 io.launch {
+                    tellClientState(conn, clientActive)
                     if (!resumed) {
                         staleRooms.addAll(groupIds)
                         enableCarbons(conn)
@@ -456,7 +496,7 @@ object Xmpp {
             hasAccount = true
             state = ConnState.ONLINE
         }
-        io.launch { enableCarbons(conn) }
+        io.launch { tellClientState(conn, clientActive); enableCarbons(conn) }
         if (!roster.isLoaded) runCatching { roster.reloadAndWait() }.onFailure { Log.w(TAG, "roster load failed", it) }
         publishRoster(roster)
         io.launch {
@@ -1420,7 +1460,7 @@ object Xmpp {
         var updated = base.copy(unread = if (m.outgoing) 0 else if (countUnread) base.unread + 1 else base.unread)
         if (m.timestamp >= base.sortKey) {
             updated = updated.copy(
-                lastMessage = chatPreview(m, base.isGroup),
+                lastMessage = chatPreview(m, base.isGroup, base.contact.name),
                 lastOutgoing = m.outgoing,
                 lastRead = m.status == MessageStatus.READ,
                 sortKey = m.timestamp,
@@ -1433,13 +1473,18 @@ object Xmpp {
         // упоминание по имени слышно и в группе без звука
         val mention = updated.isGroup && !m.outgoing && mentionsMe(peer, m.text)
         if (countUnread && (!updated.muted || mention) && AppSettings.notifications) {
-            if (AppSettings.notificationText && !Lock.on) onNotify?.invoke(updated.contact.name, chatPreview(m, updated.isGroup), peer)
+            if (AppSettings.notificationText && !Lock.on) onNotify?.invoke(updated.contact.name, chatPreview(m, updated.isGroup, updated.contact.name), peer)
             else onNotify?.invoke("Yarthorn", t("Новое сообщение"), peer)
         }
     }
 
-    private fun chatPreview(m: Message, group: Boolean): String {
+    /** Как назвать себя в «/me». */
+    val selfName: String get() = myName.ifBlank { myJid.substringBefore('@') }
+
+    private fun chatPreview(m: Message, group: Boolean, peerName: String): String {
         val p = m.preview.replace('\n', ' ')
+        // «/me ушёл» (XEP-0245): имя уже внутри текста
+        if (m.file == null && !m.isCall && isMeCommand(p)) return meText(p, if (m.outgoing) selfName else m.sender ?: peerName)
         return if (group && !m.outgoing && !m.sender.isNullOrEmpty()) "${m.sender}: $p" else p
     }
 
@@ -1448,7 +1493,7 @@ object Xmpp {
         onMain {
             val i = chats.indexOfFirst { it.id == chatId }
             if (i >= 0) chats[i] = chats[i].copy(
-                lastMessage = last?.let { chatPreview(it, chats[i].isGroup) } ?: "",
+                lastMessage = last?.let { chatPreview(it, chats[i].isGroup, chats[i].contact.name) } ?: "",
                 lastOutgoing = last?.outgoing ?: false,
                 lastRead = last?.status == MessageStatus.READ,
             )
@@ -2335,7 +2380,7 @@ object Xmpp {
             val base = if (i >= 0) chats.removeAt(i) else Chat(jid, Contact(jid, if (jid == myJid) SAVED_NAME else name ?: jid.substringBefore('@')), "")
             val kept = if (keep == null) base else base.copy(omemo = keep.omemo, pinned = keep.pinned, muted = keep.muted, archived = keep.archived)
             val c = if (last == null) kept else kept.copy(
-                lastMessage = chatPreview(last, base.isGroup), lastOutgoing = last.outgoing,
+                lastMessage = chatPreview(last, base.isGroup, base.contact.name), lastOutgoing = last.outgoing,
                 lastRead = last.status == MessageStatus.READ, sortKey = maxOf(base.sortKey, last.timestamp),
             )
             insertSorted(c)
@@ -2572,7 +2617,7 @@ object Xmpp {
                     jid, s?.name ?: jid.substringBefore('@'),
                     avatar = s?.avatarHash?.let { File(avatarDir, "$it.jpg") }?.takeIf { it.exists() }?.absolutePath,
                 ),
-                lastMessage = m?.let { chatPreview(it, s?.isGroup == true) } ?: "",
+                lastMessage = m?.let { chatPreview(it, s?.isGroup == true, s?.name ?: jid.substringBefore('@')) } ?: "",
                 unread = s?.unread ?: 0,
                 lastOutgoing = m?.outgoing ?: false,
                 lastRead = m?.status == MessageStatus.READ,

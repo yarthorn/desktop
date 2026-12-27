@@ -8,8 +8,17 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.Base64
+import kotlin.concurrent.thread
 
 val isWindows: Boolean = System.getProperty("os.name").startsWith("Windows")
+
+/**
+ * Linux: системная libstdc++ должна загрузиться раньше Skia. Внутри Skia своя копия, и если системную потом
+ * подтянет видеодрайвер (Mesa), программа падает ещё до первого окна. Вызывать самой первой.
+ */
+fun loadSystemCpp() {
+    if (System.getProperty("os.name").startsWith("Linux")) runCatching { com.sun.jna.NativeLibrary.getInstance("libstdc++.so.6") }
+}
 
 /** Папка с данными: %APPDATA%\Yarthorn (в других системах: ~/.yarthorn). Для проверок: -Dyarthorn.home=… */
 object AppDirs {
@@ -57,24 +66,50 @@ object AppDirs {
     }
 }
 
-/** Логин и пароль. На Windows пароль шифруется системой (DPAPI): прочитать его может только этот пользователь. */
+/**
+ * Логин и пароль. На Windows пароль шифруется системой (DPAPI): прочитать его может только этот пользователь.
+ * На Linux он в системном хранилище паролей ([Keyring]), а если хранилища нет - в файле, закрытом от других пользователей.
+ */
 object Account {
     private val file = AppDirs.file("account")
 
-    class Saved(val jid: String, val password: String)
+    /** [password] = null: аккаунт есть, но хранилище паролей не открылось. */
+    class Saved(val jid: String, val password: String?)
 
+    /** Адрес без пароля - сразу, хранилище при этом не трогаем. */
+    val jid: String? get() = runCatching { file.readLines(Charsets.UTF_8).takeIf { it.size >= 2 }?.first() }.getOrNull()
+
+    /** На Linux может ждать, пока человек откроет хранилище: не вызывать в потоке окна при запуске. */
     fun load(): Saved? = runCatching {
-        val (jid, kind, data) = file.readLines(Charsets.UTF_8)
-        val raw = Base64.getDecoder().decode(data)
-        val pass = if (kind == "dpapi") Crypt32Util.cryptUnprotectData(raw) else raw
-        Saved(jid, String(pass, Charsets.UTF_8))
+        val (jid, kind, data) = (file.readLines(Charsets.UTF_8) + "").take(3)
+        val pass = when (kind) {
+            "keyring" -> return@runCatching Saved(jid, Keyring.find(jid))
+            "dpapi" -> Crypt32Util.cryptUnprotectData(Base64.getDecoder().decode(data))
+            else -> Base64.getDecoder().decode(data)
+        }.toString(Charsets.UTF_8)
+        // раньше пароль на Linux лежал в файле - переносим в фоне: система может попросить создать хранилище, вход этого не ждёт
+        if (kind == "plain") thread(isDaemon = true, name = "keyring-move") {
+            if (Keyring.store(jid, pass) && jid == this.jid) runCatching { write(jid, "keyring", ByteArray(0)) }
+        }
+        Saved(jid, pass)
     }.getOrNull()
 
-    fun save(jid: String, password: String) {
+    /** false - защитить пароль системой не вышло, он в обычном файле. */
+    fun save(jid: String, password: String): Boolean {
         val raw = password.toByteArray(Charsets.UTF_8)
-        val (kind, data) = if (isWindows) "dpapi" to Crypt32Util.cryptProtectData(raw) else "plain" to raw
-        AppDirs.writeAtomic(file) { it.write((jid + "\n" + kind + "\n" + Base64.getEncoder().encodeToString(data)).toByteArray(Charsets.UTF_8)) }
+        when {
+            isWindows -> write(jid, "dpapi", Crypt32Util.cryptProtectData(raw))
+            Keyring.store(jid, password) -> write(jid, "keyring", ByteArray(0))
+            else -> { write(jid, "plain", raw); return false }
+        }
+        return true
     }
 
-    fun clear() { file.delete() }
+    private fun write(jid: String, kind: String, data: ByteArray) =
+        AppDirs.writeAtomic(file) { it.write((jid + "\n" + kind + "\n" + Base64.getEncoder().encodeToString(data)).toByteArray(Charsets.UTF_8)) }
+
+    fun clear() {
+        runCatching { file.readLines(Charsets.UTF_8) }.getOrNull()?.let { if (it.getOrNull(1) == "keyring") Keyring.remove(it[0]) }
+        file.delete()
+    }
 }

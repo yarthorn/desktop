@@ -75,9 +75,10 @@ import java.awt.event.WindowEvent
 import java.awt.event.WindowFocusListener
 import javax.swing.JOptionPane
 
-const val VERSION = "1.0.0"
+const val VERSION = "1.1.0-beta.1"
 
 fun main(args: Array<String>) {
+    loadSystemCpp()
     if (!AppDirs.lockSingleInstance()) {
         JOptionPane.showMessageDialog(null, t("Yarthorn уже запущен. Поищите значок в трее возле часов."), "Yarthorn", JOptionPane.INFORMATION_MESSAGE)
         return
@@ -108,6 +109,9 @@ fun main(args: Array<String>) {
             Lock.onChange = { ui.hideMenus(); Xmpp.updateActive() }
             Lock.watch()
             while (true) { delay(3_000); Lock.tick() }
+        }
+        LaunchedEffect(visible, window.isMinimized, CallManager.call != null) {
+            Xmpp.updateClientState((visible && !window.isMinimized) || CallManager.call != null)
         }
         NotifyWindow()
         CallWindow(icon)

@@ -76,6 +76,8 @@ gradlew packageMsi
 
 The installer lands in `build\compose\binaries\main\msi`.
 
+On Linux, `./gradlew linuxArchive` makes a `.tar.gz` with Java inside, in `build/linux`. Set `YARTHORN_JDK` to a Temurin 21 folder: the Java from your distribution pulls in its own libraries.
+
 ## Found a bug?
 
 [Open an issue](https://github.com/yarthorn/desktop/issues) with the version and what you were doing. `yarthorn.log` from the data folder helps, but remove real addresses first.

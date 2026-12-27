@@ -7,7 +7,7 @@ plugins {
     id("com.google.devtools.ksp") version "2.0.21-1.0.28"
 }
 
-version = "1.0.0"
+version = "1.1.0-beta.1"
 
 // системные части WebRTC и ffmpeg - только для той системы, где собираем
 val natives = when {
@@ -62,12 +62,14 @@ dependencies {
 compose.desktop {
     application {
         mainClass = "com.yarthorn.desktop.MainKt"
+        // Java, которая ляжет внутрь программы. Для Linux берём Temurin: Java из Ubuntu тянет библиотеки самой Ubuntu
+        System.getenv("YARTHORN_JDK")?.let { javaHome = it }
         // русские имена файлов в библиотеках ffmpeg; на Java 17 без этого берётся кодировка Windows-1251
         jvmArgs("-Dfile.encoding=UTF-8")
         nativeDistributions {
             targetFormats(TargetFormat.Msi, TargetFormat.Exe)
             packageName = "Yarthorn"
-            packageVersion = "1.0.0"
+            packageVersion = "1.1.0"
             description = "Yarthorn"
             // jdk.naming.dns - поиск сервера по домену (SRV): без него установленная программа не подключится
             modules("java.naming", "jdk.naming.dns", "java.management", "java.security.sasl", "java.sql", "jdk.crypto.ec", "jdk.unsupported")
@@ -79,8 +81,20 @@ compose.desktop {
                 // не менять: по этому номеру Windows понимает, что это обновление, а не новая программа
                 upgradeUuid = "6b0f9f0a-52c7-4e0e-9d5e-2f4e7c1c8a31"
             }
+            linux { iconFile.set(project.file("src/main/resources/icon.png")) }
         }
     }
+}
+
+// Готовая программа для любого Linux одним архивом, Java внутри.
+// Собирать на Linux: YARTHORN_JDK=/путь/к/temurin-21 ./gradlew linuxArchive
+val linuxArchive by tasks.registering(Tar::class) {
+    dependsOn("createDistributable")
+    compression = Compression.GZIP
+    archiveFileName.set("yarthorn-${project.version}-linux-x64.tar.gz")
+    destinationDirectory.set(layout.buildDirectory.dir("linux"))
+    from(layout.buildDirectory.dir("compose/binaries/main/app"))
+    from("linux") { into("Yarthorn"); filePermissions { unix("755") } }
 }
 
 java {

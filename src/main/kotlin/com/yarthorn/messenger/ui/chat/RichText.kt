@@ -222,5 +222,36 @@ fun splitCode(text: String): List<Pair<Boolean, String>> {
     return out
 }
 
+private const val ME = "/me "
+
+/** «/me ушёл» (XEP-0245): сообщение о действии, показываем «* Имя ушёл». */
+fun isMeCommand(text: String): Boolean = text.startsWith(ME) && text.length > ME.length
+
+/** То же одной строкой - для списка чатов и уведомлений. */
+fun meText(text: String, who: String): String = "* $who ${text.removePrefix(ME)}"
+
+/** Сообщение в пузыре; [who] - кто написал, для «/me». Имя не оформляем: в нике могут быть * и _. */
+internal fun messageText(
+    text: String,
+    who: String,
+    textColor: Color,
+    linkColor: Color,
+    nicks: List<String> = emptyList(),
+    revealed: Set<Int> = emptySet(),
+    onCode: ((String) -> Unit)? = null,
+    onReveal: (Int) -> Unit = {},
+): AnnotatedString {
+    if (!isMeCommand(text)) return richText(text, textColor, linkColor, nicks, revealed, onCode, onReveal)
+    val rest = richText(text.removePrefix(ME), textColor, linkColor, nicks, revealed, onCode, onReveal)
+    return buildAnnotatedString {
+        withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+            append("* ")
+            withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) { append(who) }
+            append(" ")
+            append(rest)
+        }
+    }
+}
+
 /** Текст без значков оформления - для списка чатов и уведомлений. */
 fun stripStyling(text: String): String = richText(text, Color.Black, Color.Black).text
