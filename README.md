@@ -52,6 +52,17 @@ The installer is not signed with a paid certificate, so Windows may show a blue 
 
 Your data is in `%APPDATA%\Yarthorn`. Uninstalling leaves it there, delete the folder by hand if you want it gone.
 
+### Linux
+
+A test build, checked on Ubuntu 24.04. Take the `.tar.gz` from [Releases](https://github.com/yarthorn/desktop/releases/latest), Java is inside:
+
+```
+tar xzf yarthorn-*-linux-x64.tar.gz
+./Yarthorn/bin/Yarthorn
+```
+
+`./Yarthorn/add-to-menu.sh` adds it to the applications menu. You need a 64-bit Intel or AMD computer and glibc 2.35 or newer. Your data is in `~/.yarthorn`.
+
 ## Before you rely on it
 
 The app is new. Things to keep in mind:
@@ -59,9 +70,9 @@ The app is new. Things to keep in mind:
 <table>
 <tr><td valign="top" nowrap><b>Audit</b></td><td>Nobody has checked the code independently.</td></tr>
 <tr><td valign="top" nowrap><b>New keys</b></td><td>A contact's new device is trusted automatically.</td></tr>
-<tr><td valign="top" nowrap><b>On disk</b></td><td>Messages and keys are not encrypted by the app, the lock only hides the window. The password is protected by Windows.</td></tr>
+<tr><td valign="top" nowrap><b>On disk</b></td><td>Messages and keys are not encrypted by the app, the lock only hides the window. The password is protected by Windows, and on Linux it is in the system password store. If there is no store, it stays in a file and the app says so.</td></tr>
 <tr><td valign="top" nowrap><b>Strangers</b></td><td>Contact requests are accepted automatically, there is no blocking yet.</td></tr>
-<tr><td valign="top" nowrap><b>Your IP</b></td><td>Calls are direct, so the other side can see it. If your server has no STUN, Google's public one is used.</td></tr>
+<tr><td valign="top" nowrap><b>Your IP</b></td><td>Calls are direct, so the other side can see it. If your server has no STUN, Google's public one is used. The daily check for a new version goes to GitHub, you can turn it off in Settings, About.</td></tr>
 <tr><td valign="top" nowrap><b>Gajim</b></td><td>After importing its keys, don't use both on the same account, encryption will break.</td></tr>
 </table>
 

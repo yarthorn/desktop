@@ -75,7 +75,7 @@ import java.awt.event.WindowEvent
 import java.awt.event.WindowFocusListener
 import javax.swing.JOptionPane
 
-const val VERSION = "1.1.0-beta.1"
+const val VERSION = "1.1.0"
 
 fun main(args: Array<String>) {
     loadSystemCpp()

@@ -7,7 +7,7 @@ plugins {
     id("com.google.devtools.ksp") version "2.0.21-1.0.28"
 }
 
-version = "1.1.0-beta.1"
+version = "1.1.0"
 
 // системные части WebRTC и ffmpeg - только для той системы, где собираем
 val natives = when {
