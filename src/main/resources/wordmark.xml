@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Надпись yarthorn, цвет задаёт экран. Создаётся tools/logo/make.py -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="122dp"
+    android:height="34dp"
+    android:viewportWidth="794"
+    android:viewportHeight="222">
+    <path android:strokeColor="#FF000000" android:strokeWidth="22" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M20,68 V112 A36,36 0 0 0 92,112 M92,68 V168 A34,34 0 0 1 58,202 H40" />
+    <path android:strokeColor="#FF000000" android:strokeWidth="22" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M217,111 A43,43 0 1 1 131,111 A43,43 0 1 1 217,111 M217,68 V154" />
+    <path android:strokeColor="#FF000000" android:strokeWidth="22" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M256,154 V110 A42,42 0 0 1 292,68" />
+    <path android:strokeColor="#FF000000" android:strokeWidth="22" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M349,30 V122 A32,32 0 0 0 372,154" />
+    <path android:strokeColor="#FF000000" android:strokeWidth="22" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M334,68 H422 A40,40 0 0 1 462,108 V154 M405,20 V154" />
+    <path android:strokeColor="#FF000000" android:strokeWidth="22" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M588,111 A43,43 0 1 1 502,111 A43,43 0 1 1 588,111" />
+    <path android:strokeColor="#FF000000" android:strokeWidth="22" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M628,154 V110 A42,42 0 0 1 668,68" />
+    <path android:strokeColor="#FF000000" android:strokeWidth="22" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M702,68 V154 M702,108 A36,40 0 0 1 774,108 V154" />
+</vector>
