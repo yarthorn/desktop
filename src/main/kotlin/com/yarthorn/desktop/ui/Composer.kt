@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -61,6 +62,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yarthorn.messenger.data.Chat
 import com.yarthorn.messenger.data.Message
+import com.yarthorn.messenger.data.AppSettings
+import com.yarthorn.messenger.data.KeyWatch
 import com.yarthorn.messenger.data.Omemo
 import com.yarthorn.messenger.data.formatDuration
 import com.yarthorn.messenger.data.formatSize
@@ -188,7 +191,33 @@ fun Composer(ui: Ui, chat: Chat, lastOwn: () -> Message?) {
         }
     }
 
+    val self = chat.id == Xmpp.myJid
+    val sealed = (chat.omemo || self) && Omemo.supported[chat.id] == true
+    val plainOk = AppSettings.plainOk(chat.id)
+    // ключей нет, а писать открыто человек не разрешал: сообщения ждут
+    val noKeys = chat.omemo && !plainOk && !self && (Xmpp.waitingKeys[chat.id] == true || !chat.isGroup && Omemo.supported[chat.id] == false)
+    val open = !self && !noKeys && (!chat.omemo || !sealed && (plainOk || chat.isGroup && Omemo.supported[chat.id] == false))
+    val members = if (chat.isGroup) Xmpp.groupMembers[chat.id].orEmpty() else emptyList()
+    val newKeys = (if (chat.isGroup) members.mapNotNull { it.jid }.filter { it != Xmpp.myJid } else listOf(chat.id)).filter { KeyWatch.fresh(it).isNotEmpty() }
+
     Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 14.dp)) {
+        if (newKeys.isNotEmpty()) Notice(
+            Ico.KEY, c.accent, t("Новый ключ шифрования: %s", newKeys.joinToString(", ") { j -> Xmpp.chat(j)?.contact?.name ?: members.firstOrNull { it.jid == j }?.nick ?: j }),
+            t("Новое устройство, или приложение переустановлено. Если сомневаетесь, сверьте ключ при встрече или по звонку."),
+        ) {
+            LinkText(t("Понятно")) { newKeys.forEach(KeyWatch::accept) }
+            if (!chat.isGroup && !ui.info) LinkText(t("Посмотреть ключ")) { ui.toggleInfo() }
+        }
+        if (noKeys) Notice(
+            Ico.LOCK, c.danger, t("Нет ключей шифрования, сообщения ждут"),
+            t("Собеседник ещё не подтвердил контакт, или его приложение не умеет шифровать."),
+        ) {
+            LinkText(t("Писать без шифрования")) {
+                ui.confirm = Ui.Confirm(
+                    t("Писать без шифрования?"), t("Сообщения в этом чате сможет прочитать сервер. Когда ключи появятся, шифрование включится само."), t("Писать открыто"),
+                ) { Xmpp.allowPlain(chat.id) }
+            }
+        }
         val ref = mode.edit ?: mode.reply
         if (ref != null) Row(Modifier.fillMaxWidth().padding(bottom = 8.dp).background(c.field, RoundedCornerShape(16.dp)).padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(if (mode.edit != null) Ico.EDIT else Ico.REPLY, 19.dp, c.accent)
@@ -216,7 +245,7 @@ fun Composer(ui: Ui, chat: Chat, lastOwn: () -> Message?) {
                     IconBtn(Ico.SMILE, t("Эмодзи и стикеры"), Modifier.padding(vertical = 3.dp), tint = if (panel) c.accent else c.sub) { panel = !panel; focus.requestFocus() }
                     Box(Modifier.weight(1f).heightIn(min = 48.dp, max = 180.dp).padding(start = 4.dp, top = 13.dp, bottom = 13.dp), contentAlignment = Alignment.CenterStart) {
                         if (text.text.isEmpty()) Text(
-                            if ((chat.omemo || chat.id == Xmpp.myJid) && Omemo.supported[chat.id] == true) t("Зашифрованное сообщение") else t("Сообщение"), color = c.sub, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            if (sealed) t("Зашифрованное сообщение") else if (open) t("Сообщение без шифрования") else t("Сообщение"), color = c.sub, fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
                         BasicTextField(
                             text, { text = it }, textStyle = TextStyle(color = c.textPrimary, fontSize = 15.sp, lineHeight = 21.sp, fontFamily = AppFont), cursorBrush = SolidColor(c.accent),
@@ -297,5 +326,19 @@ fun AttachDialog(ui: Ui, chat: Chat, files: List<File>) = Dialog({ ui.attach = n
         }
         if (pictures.isNotEmpty()) MenuRow(Ico.PHOTO, t("Сжать картинки"), height = 48.dp, onClick = { compress = !compress }) { Toggle(compress) }
         PrimaryButton(t("Отправить"), Modifier.fillMaxWidth().padding(top = 8.dp), onClick = { send() })
+    }
+}
+
+/** Плашка над полем ввода: что-то с шифрованием. */
+@Composable
+private fun Notice(ico: Ico, tint: Color, title: String, text: String, actions: @Composable () -> Unit) {
+    val c = Tg.colors
+    Column(Modifier.fillMaxWidth().padding(bottom = 8.dp).background(c.field, RoundedCornerShape(16.dp)).padding(start = 16.dp, end = 16.dp, top = 11.dp, bottom = 4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(ico, 17.dp, tint)
+            Text(title, color = c.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 9.dp))
+        }
+        Text(text, color = c.sub, fontSize = 13.sp, lineHeight = 18.sp, modifier = Modifier.padding(top = 3.dp))
+        Row(Modifier.offset(x = (-12).dp)) { actions() }
     }
 }

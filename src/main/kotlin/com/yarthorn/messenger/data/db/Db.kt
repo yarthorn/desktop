@@ -47,6 +47,8 @@ data class MessageEntity(
     val replyId: String? = null,
     /** Кто в группе не прочитает (ники по одному в строке). */
     val missed: String? = null,
+    /** Когда собеседник прочитал; null - не прочитал или время неизвестно (прочитано до версии 1.2). */
+    val readAt: Long? = null,
 )
 
 /** Для поиска: без остальных полей, чтобы не читать всю базу. */
@@ -66,6 +68,10 @@ data class ChatEntity(
     val draft: String? = null,
     @ColumnInfo(defaultValue = "0") val isGroup: Boolean = false,
     val nick: String? = null,
+    /** Запрос от незнакомого или приглашение в группу: ждёт решения. */
+    @ColumnInfo(defaultValue = "0") val request: Boolean = false,
+    /** Есть в списке контактов на сервере. */
+    @ColumnInfo(defaultValue = "1") val isContact: Boolean = true,
 )
 
 @Dao
@@ -92,8 +98,8 @@ interface MessageDao {
     @Query("UPDATE messages SET status = 0 WHERE id = :id")
     suspend fun markPending(id: Long)
 
-    @Query("UPDATE messages SET status = 3 WHERE chatJid = :jid AND outgoing = 1 AND timestamp <= :upTo AND status BETWEEN 1 AND 2")
-    suspend fun markReadUpTo(jid: String, upTo: Long)
+    @Query("UPDATE messages SET status = 3, readAt = COALESCE(readAt, :at) WHERE chatJid = :jid AND outgoing = 1 AND timestamp <= :upTo AND status BETWEEN 1 AND 2")
+    suspend fun markReadUpTo(jid: String, upTo: Long, at: Long)
 
     @Query("UPDATE messages SET body = :body, edited = 1 WHERE id = :id")
     suspend fun updateBody(id: Long, body: String)
@@ -197,7 +203,22 @@ private val MIGRATION_11_12 = object : Migration(11, 12) {
     }
 }
 
-@Database(entities = [MessageEntity::class, ChatEntity::class], version = 12, exportSchema = false)
+/** Версия 13: когда прочитали. */
+private val MIGRATION_12_13 = object : Migration(12, 13) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE messages ADD COLUMN readAt INTEGER")
+    }
+}
+
+/** Версия 14: запросы от незнакомых и кто на самом деле в контактах. */
+private val MIGRATION_13_14 = object : Migration(13, 14) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("ALTER TABLE chats ADD COLUMN request INTEGER NOT NULL DEFAULT 0")
+        connection.execSQL("ALTER TABLE chats ADD COLUMN isContact INTEGER NOT NULL DEFAULT 1")
+    }
+}
+
+@Database(entities = [MessageEntity::class, ChatEntity::class], version = 14, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun messages(): MessageDao
     abstract fun chats(): ChatDao
@@ -207,7 +228,7 @@ abstract class AppDatabase : RoomDatabase() {
             Room.databaseBuilder<AppDatabase>(name = file.absolutePath)
                 .setDriver(BundledSQLiteDriver())
                 .setQueryCoroutineContext(Dispatchers.IO)
-                .addMigrations(MIGRATION_10_11, MIGRATION_11_12)
+                .addMigrations(MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14)
                 .build()
     }
 }

@@ -66,4 +66,27 @@ object AppSettings {
         if (value == null) p.remove(key) else p.setProperty(key, value)
         AppDirs.writeAtomic(file) { out -> out.writer(Charsets.UTF_8).also { p.store(it, null) }.flush() }
     }
+
+    /** Чаты, где человек разрешил писать без шифрования, пока у собеседника нет ключей. */
+    private var plainOkTick by androidx.compose.runtime.mutableIntStateOf(0)
+
+    fun plainOk(chatId: String): Boolean {
+        @Suppress("UNUSED_VARIABLE") val tick = plainOkTick // подписка на изменения
+        return get("plainOk_$chatId") != null
+    }
+
+    fun setPlainOk(chatId: String, on: Boolean) {
+        if (plainOk(chatId) == on) return
+        put("plainOk_$chatId", if (on) "1" else null)
+        plainOkTick++
+    }
+
+    /** Записи, привязанные к аккаунту: выходим - стираем. */
+    fun forgetAccount() {
+        synchronized(p) {
+            p.keys.map { it.toString() }.filter { k -> listOf("plainOk_", "keys_", "gap_", "roomFix_").any { k.startsWith(it) } }.forEach { p.remove(it) }
+            put("archiveFix", null)
+        }
+        plainOkTick++
+    }
 }

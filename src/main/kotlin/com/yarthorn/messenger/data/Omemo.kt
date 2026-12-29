@@ -13,7 +13,10 @@ import org.jivesoftware.smackx.omemo.OmemoMessage
 import org.jivesoftware.smackx.omemo.element.OmemoElement
 import org.jivesoftware.smackx.omemo.exceptions.UndecidedOmemoIdentityException
 import org.jivesoftware.smackx.omemo.internal.OmemoCachedDeviceList
+import org.jivesoftware.smackx.omemo.element.OmemoDeviceListElement
+import org.jivesoftware.smackx.omemo.element.OmemoDeviceListElement_VAxolotl
 import org.jivesoftware.smackx.pubsub.AccessModel
+import org.jivesoftware.smackx.pubsub.PayloadItem
 import org.jivesoftware.smackx.pubsub.PubSubManager
 import org.jivesoftware.smackx.omemo.internal.OmemoDevice
 import org.jivesoftware.smackx.omemo.listener.OmemoMessageListener
@@ -77,11 +80,17 @@ object Omemo {
         try {
             val m = OmemoManager.getInstanceFor(conn)
             m.setTrustCallback(object : OmemoTrustCallback {
-                override fun getTrust(device: OmemoDevice, fingerprint: OmemoFingerprint): TrustState = TrustState.trusted
+                // доверяем всем, но о новых ключах говорим (KeyWatch). Smack спрашивает здесь про каждое устройство перед шифрованием
+                override fun getTrust(device: OmemoDevice, fingerprint: OmemoFingerprint): TrustState {
+                    watch(device, fingerprint)
+                    return TrustState.trusted
+                }
+
                 override fun setTrust(device: OmemoDevice, fingerprint: OmemoFingerprint, state: TrustState) = Unit
             })
             m.addOmemoMessageListener(object : OmemoMessageListener {
                 override fun onOmemoMessageReceived(stanza: Stanza, decryptedMessage: OmemoMessage.Received) {
+                    watch(decryptedMessage.senderDevice, decryptedMessage.sendersFingerprint)
                     if (decryptedMessage.isKeyTransportMessage) return
                     val body = decryptedMessage.body ?: return
                     onMessage(stanza, body)
@@ -106,6 +115,7 @@ object Omemo {
                     stanza: Stanza,
                     decryptedOmemoMessage: OmemoMessage.Received,
                 ) {
+                    watch(decryptedOmemoMessage.senderDevice, decryptedOmemoMessage.sendersFingerprint)
                     if (decryptedOmemoMessage.isKeyTransportMessage) return
                     val body = decryptedOmemoMessage.body ?: return
                     onMucMessage(muc.room.toString(), stanza, body)
@@ -114,9 +124,33 @@ object Omemo {
             m.initialize()
             manager = m
             Log.i(TAG, "OMEMO ready, device ${m.deviceId}")
-            kotlin.concurrent.thread(name = "omemo-open", isDaemon = true) { openOwnKeys(conn, m.deviceId) }
+            kotlin.concurrent.thread(name = "omemo-open", isDaemon = true) {
+                openOwnKeys(conn, m.deviceId)
+                // вразнобой: телефон и компьютер, вошедшие вместе, не должны снова столкнуться
+                for (pause in listOf(8_000L, 40_000L)) {
+                    Thread.sleep(pause + SecureRandom().nextInt(5_000))
+                    if (manager !== m || !conn.isAuthenticated) return@thread
+                    ensureListed(conn, m.deviceId)
+                }
+            }
         } catch (e: Exception) {
             Log.w(TAG, "OMEMO init failed", e)
+        }
+    }
+
+    /**
+     * Наше устройство должно быть в списке на сервере, иначе нам перестанут шифровать. Список общий на аккаунт, и два
+     * устройства, вошедшие одновременно, могут затереть друг друга: каждое читает его, дописывает себя и кладёт обратно.
+     */
+    private fun ensureListed(conn: XMPPTCPConnection, deviceId: Int) {
+        try {
+            val node = PubSubManager.getInstanceFor(conn, conn.user.asBareJid()).getLeafNode("$NS.devicelist")
+            val list = node.getItems<PayloadItem<OmemoDeviceListElement>>(1).lastOrNull()?.payload ?: return
+            if (deviceId in list.deviceIds) return
+            Log.w(TAG, "own device is missing in the list, adding")
+            node.publish(PayloadItem("current", OmemoDeviceListElement_VAxolotl(list.copyDeviceIds() + deviceId)))
+        } catch (e: Exception) {
+            Log.w(TAG, "own device list check failed", e)
         }
     }
 
@@ -138,8 +172,15 @@ object Omemo {
         }
     }
 
+    /** Из истории ключи не берём: там могут быть давно выброшенные устройства. */
+    private fun watch(device: OmemoDevice?, fingerprint: OmemoFingerprint?) {
+        val jid = device?.jid ?: return
+        if (fingerprint != null && jid != manager?.ownJid) KeyWatch.seen(jid.toString(), fingerprint.toString())
+    }
+
     fun reset() {
         manager = null
+        KeyWatch.reset()
         supported.clear()
         askedDevices.clear()
     }
@@ -180,7 +221,10 @@ object Omemo {
             }
             // в личном чате должно остаться хоть одно устройство собеседника, иначе прочитать будет некому
             val peer = to.singleOrNull()?.takeIf { it != own.jid } ?: return
-            if (store.loadCachedDeviceList(own, peer).activeDevices.isEmpty()) throw NoReachableDevicesException(peer.toString())
+            if (store.loadCachedDeviceList(own, peer).activeDevices.isEmpty()) {
+                deadDevices.keys.removeIf { it.jid == peer } // в следующий раз спросим ключи снова
+                throw NoReachableDevicesException(peer.toString())
+            }
         }
         skipDead()
         return try {
@@ -198,7 +242,7 @@ object Omemo {
     fun encrypt(jid: String, text: String, builder: MessageBuilder): StanzaMessage {
         val m = manager ?: throw IllegalStateException("OMEMO не готово")
         val to = JidCreate.entityBareFrom(jid)
-        return encryptSkippingDead(m, setOf(to), text).buildMessage(builder, to)
+        return encryptSkippingDead(m, setOf(to), text).buildMessage(builder, to).also { KeyWatch.met(listOf(to.toString())) }
     }
 
     /** Можно ли шифровать в группе: она закрытая, участники видят адреса друг друга и у всех есть ключи. */
@@ -223,6 +267,7 @@ object Omemo {
         val ids = sent.element.header.keys.map { it.id }.toSet()
         val missed = to.filter { jid -> m.getDevicesOf(jid.asBareJid()).none { it.deviceId in ids } }.map { it.toString() }.toSet()
         if (to.isNotEmpty() && missed.size == to.size) throw NoReachableDevicesException(muc.room.toString())
+        KeyWatch.met(to.map { it.toString() } - missed)
         // Smack при шифровании ставит тип «chat» - а в группу нужно «groupchat»,
         // иначе сервер группы отвечает «not-acceptable» (как будто вы не в группе)
         return asGroupchat(sent.buildMessage(builder, muc.room)) to missed
@@ -256,7 +301,8 @@ object Omemo {
         return msg
     }
 
-    /** Расшифровать сообщение из истории (MAM). null - не получилось. */
+    /** Расшифровать сообщение из истории (MAM). null - не получилось. Строго по одному: архивы чатов и групп читаются одновременно. */
+    @Synchronized
     fun decrypt(sender: String, stanza: Stanza): String? {
         val m = manager ?: return null
         val element: ExtensionElement = stanza.getExtension("encrypted", NS) ?: return null

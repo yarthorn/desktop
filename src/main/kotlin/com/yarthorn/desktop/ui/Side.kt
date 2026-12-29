@@ -89,12 +89,12 @@ fun InfoPanel(ui: Ui, chat: Chat, modifier: Modifier = Modifier) {
                 MenuRow(Ico.LOCK, t("Шифрование"), height = 46.dp, onClick = { Xmpp.setChatOmemo(chat.id, !chat.omemo) }) { Toggle(chat.omemo) }
                 if (chat.omemo && Omemo.supported[chat.id] == false) Hint(
                     if (chat.isGroup) t("Эта группа не подходит для шифрования: нужна закрытая, где участники видят адреса друг друга.")
-                    else t("У собеседника нет устройств с шифрованием, сообщения уходят открытым текстом."),
+                    else if (com.yarthorn.messenger.data.AppSettings.plainOk(chat.id)) t("У собеседника нет ключей, сообщения идут открытым текстом") else t("У собеседника нет ключей, сообщения ждут"),
                     Modifier.padding(start = 18.dp, end = 18.dp, bottom = 10.dp),
                 )
             }
             if (!saved && !chat.isGroup && chat.omemo) {
-                var keys by remember(chat.id) { mutableStateOf(false) }
+                var keys by remember(chat.id) { mutableStateOf(com.yarthorn.messenger.data.KeyWatch.fresh(chat.id).isNotEmpty()) }
                 MenuRow(Ico.KEY, t("Ключи шифрования"), height = 46.dp, onClick = { keys = !keys }) { Icon(if (keys) Ico.DOWN else Ico.RIGHT, 16.dp) }
                 if (keys) KeysBlock(chat)
             }
@@ -119,6 +119,7 @@ fun InfoPanel(ui: Ui, chat: Chat, modifier: Modifier = Modifier) {
             }
             MenuRow(Ico.SAVE, t("Экспорт истории…"), height = 46.dp, onClick = { ui.export = chat })
             if (!saved) MenuRow(Ico.ARCHIVE, if (chat.archived) t("Вернуть из архива") else t("В архив"), height = 46.dp, onClick = { Xmpp.setChatArchived(chat.id, !chat.archived) })
+            PersonActions(ui, chat)
             MenuRow(if (chat.isGroup) Ico.EXIT else Ico.TRASH, if (chat.isGroup) t("Покинуть группу") else t("Удалить чат"), color = c.danger, height = 46.dp, onClick = { ui.askDelete(chat) })
             Spacer(Modifier.height(12.dp))
         }
@@ -220,6 +221,7 @@ fun LoginScreen() {
     var history by remember { mutableStateOf(true) }
     var keys by remember { mutableStateOf(true) }
     var note by remember { mutableStateOf<String?>(null) }
+    var signingUp by remember { mutableStateOf(false) }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
         focus.requestFocus()
@@ -265,6 +267,10 @@ fun LoginScreen() {
             Modifier.verticalScroll(rememberScrollState()).padding(16.dp).widthIn(max = 400.dp).fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(c.surface).padding(start = 28.dp, end = 28.dp, top = 30.dp, bottom = 18.dp),
             horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (signingUp) {
+                SignUpForm({ signingUp = false }) { address, p -> signingUp = false; jid = address; pass = p; Xmpp.login(address, p, null) }
+                return@Column
+            }
             val center = androidx.compose.ui.text.style.TextAlign.Center
             Logo(76.dp)
             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -309,6 +315,8 @@ fun LoginScreen() {
                     others.take(4).forEach { a -> MenuRow(Ico.USER, a, height = 46.dp, onClick = { jid = a }) }
                 }
                 if (source == null) Hint(t("Компьютер станет отдельным устройством OMEMO. Зашифрованные сообщения, отправленные до входа, здесь прочитать нельзя."))
+                // хранилище паролей не открылось, а переписка прежнего аккаунта на месте: новый поверх неё не заводим
+                if (!busy && com.yarthorn.desktop.Account.jid == null) LinkText(t("Создать аккаунт")) { note = null; Xmpp.lastError = null; signingUp = true }
                 if (!busy) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     LinkText(t("Из копии .xgb…")) { chooseCopy() }
                     if (source == null && others.isEmpty()) LinkText(t("Из Gajim…")) { chooseGajim() }

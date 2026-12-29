@@ -49,6 +49,10 @@ data class Chat(
     val draft: String = "",
     /** Групповой чат. */
     val isGroup: Boolean = false,
+    /** Написал незнакомый или позвали в группу: ждёт решения, в общем списке не показываем. */
+    val request: Boolean = false,
+    /** Есть в списке контактов на сервере. */
+    val isContact: Boolean = true,
 ) {
     val time: String get() = formatChatTime(sortKey)
 }
@@ -88,7 +92,18 @@ data class Message(
     val replyId: String? = null,
     /** Кто в группе не прочитает: ников, чьих ключей не нашлось, по одному в строке. null - прочитают все. */
     val missed: String? = null,
+    /** Когда собеседник прочитал наше сообщение; null - ещё нет или время неизвестно. */
+    val readAt: Long? = null,
 ) {
+    /** Строка для меню своего сообщения: когда прочитано или что с ним сейчас. */
+    val statusNote: String?
+        get() = if (!outgoing || isCall) null else when (status) {
+            MessageStatus.SENDING -> t("Ещё не отправлено")
+            MessageStatus.SENT -> t("Отправлено")
+            MessageStatus.DELIVERED -> t("Доставлено, отметки о прочтении нет")
+            MessageStatus.READ -> readAt?.let(::formatReadAt) ?: t("Прочитано собеседником")
+        }
+
     /** «Не прочитают: Катя, Олег и ещё 3». */
     val missedNote: String?
         get() = missed?.split('\n')?.let { all ->
@@ -225,6 +240,18 @@ fun formatDay(ts: Long): String {
         d == today.minusDays(1) -> t("Вчера")
         d.year == today.year -> d.format(dayMonth)
         else -> d.format(dayMonthYear)
+    }
+}
+
+/** «Прочитано сегодня в 21:07», «Прочитано вчера в 9:15», «Прочитано 5 ноября в 12:00». */
+fun formatReadAt(ts: Long): String {
+    val d = date(ts)
+    val today = LocalDate.now()
+    val time = formatMessageTime(ts)
+    return when {
+        d == today -> t("Прочитано сегодня в %s", time)
+        d == today.minusDays(1) -> t("Прочитано вчера в %s", time)
+        else -> t("Прочитано %s в %s", d.format(if (d.year == today.year) dayMonth else dayMonthYear), time)
     }
 }
 

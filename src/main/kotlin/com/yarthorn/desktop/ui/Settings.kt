@@ -116,7 +116,7 @@ fun SettingsTab(ui: Ui, single: Boolean, listWidth: Dp) {
                         Section.NOTIFY -> Notifications(ui)
                         Section.LOOK -> Look()
                         Section.LANGUAGE -> Card { I18n.LANGUAGES.forEach { (code, name) -> MenuRow(null, t(name), height = 50.dp, onClick = { AppSettings.updateLanguage(code) }) { if (AppSettings.language == code) Icon(Ico.CHECK, 20.dp, c.accent) } } }
-                        Section.LOCK -> LockSection { ui.code = it }
+                        Section.LOCK -> { LockSection { ui.code = it }; BlockedSection() }
                         Section.BACKUP -> {
                             Card { MenuRow(Ico.SAVE, t("Сохранить копию…"), height = 50.dp, onClick = { ui.backup = true }) }
                             Hint(t("Переписка, чаты, стикеры и пароль от аккаунта в одном файле .xgb. Он зашифрован паролем, который вы зададите. Файл откроет Yarthorn на телефоне и на компьютере."), Modifier.padding(horizontal = 6.dp))

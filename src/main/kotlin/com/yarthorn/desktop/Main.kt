@@ -75,7 +75,7 @@ import java.awt.event.WindowEvent
 import java.awt.event.WindowFocusListener
 import javax.swing.JOptionPane
 
-const val VERSION = "1.1.0"
+const val VERSION = "1.2.0"
 
 fun main(args: Array<String>) {
     loadSystemCpp()
@@ -98,7 +98,7 @@ fun main(args: Array<String>) {
             Xmpp.shutdown()
             exitApplication()
         }
-        val unread = Xmpp.chats.filter { !it.muted }.sumOf { it.unread }
+        val unread = Xmpp.chats.filter { !it.muted && !it.request }.sumOf { it.unread }
         val show = { visible = true; window.isMinimized = false; ui.toFront() }
         LaunchedEffect(unread) { Notifier.badge(unread) }
         LaunchedEffect(Unit) {
@@ -122,7 +122,7 @@ fun main(args: Array<String>) {
                 onAction = show,
                 menu = {
                     Item(t("Открыть Yarthorn"), onClick = show)
-                    if (Lock.enabled && !Lock.on && Xmpp.hasAccount) Item(t("Заблокировать"), onClick = Lock::lock)
+                    if (Lock.enabled && !Lock.on && Xmpp.hasAccount) Item(t("Заблокировать программу"), onClick = Lock::lock)
                     Item(t("Выйти"), onClick = quit)
                 },
             )
@@ -179,6 +179,10 @@ class Ui {
     val searchFocus = FocusRequester()
 
     var archive by mutableStateOf(false)
+    /** В списке показаны запросы от незнакомых. */
+    var requests by mutableStateOf(false)
+    /** Кого собираемся убрать из контактов. */
+    var dropContact by mutableStateOf<Chat?>(null)
     var newGroup by mutableStateOf(false)
     /** Поиск внутри открытого чата. */
     var chatSearch by mutableStateOf(false)
@@ -259,7 +263,7 @@ class Ui {
     fun onKey(e: KeyEvent): Boolean {
         if (e.type != KeyEventType.KeyDown || !Xmpp.hasAccount || Lock.on) return false
         if (e.isCtrlPressed && e.key == Key.L) { if (Lock.enabled) Lock.lock() else code = CodeAsk.SET; return true }
-        val dialog = newChat || newGroup || attach != null || forward != null || invite != null || rename != null || sound != null || confirm != null || export != null || backup || code != null
+        val dialog = newChat || newGroup || attach != null || forward != null || invite != null || rename != null || sound != null || confirm != null || dropContact != null || export != null || backup || code != null
         // стрелки в просмотре; буквы - в поле ввода, даже если курсор не там (например, после выделения текста)
         val v = viewer
         if (v != null && tab == Tab.CHATS && Xmpp.openChat != null && (e.key == Key.DirectionLeft || e.key == Key.DirectionRight)) {
@@ -279,14 +283,14 @@ class Ui {
             e.key == Key.Escape && popup != null -> { popup = null; true }
             e.key == Key.Escape && dialog -> {
                 newChat = false; newGroup = false
-                attach = null; forward = null; invite = null; rename = null; sound = null; confirm = null; export = null; backup = false; code = null
+                attach = null; forward = null; invite = null; rename = null; sound = null; confirm = null; dropContact = null; export = null; backup = false; code = null
                 true
             }
             e.key == Key.Escape && tab != Tab.CHATS -> { show(Tab.CHATS); true }
             e.key == Key.Escape && v != null -> { viewer = null; true }
             e.key == Key.Escape && selected.isNotEmpty() -> { selected.clear(); true }
             e.key == Key.Escape && chatSearch -> { chatSearch = false; focusInput(); true }
-            e.key == Key.Escape && archive && query.isEmpty() && Xmpp.openChat == null -> { archive = false; true }
+            e.key == Key.Escape && (archive || requests) && query.isEmpty() && Xmpp.openChat == null -> { archive = false; requests = false; true }
             e.key == Key.Escape && query.isNotEmpty() -> { query = ""; true }
             // ответ и правку отменяет само поле ввода, а «пустой» Esc закрывает чат
             e.key == Key.Escape && mode.reply == null && mode.edit == null && Xmpp.openChat != null -> { open(null); true }
@@ -300,7 +304,7 @@ class Ui {
     }
 
     private fun step(d: Int) {
-        val list = Xmpp.chats.filter { !it.archived }
+        val list = Xmpp.chats.filter { !it.archived && !it.request }
         if (list.isEmpty()) return
         val i = list.indexOfFirst { it.id == Xmpp.openChat }
         open(list[Math.floorMod(if (i < 0) 0 else i + d, list.size)].id)
@@ -378,6 +382,7 @@ fun MainWindow(ui: Ui) {
         ui.export?.let { ExportDialog(it) { ui.export = null } }
         if (ui.backup) BackupDialog { ui.backup = false }
         ui.code?.let { CodeDialog(it) { ui.code = null } }
+        ui.dropContact?.let { DeleteContactDialog(it) { ui.dropContact = null } }
         ui.confirm?.let { ConfirmDialog(it) { ui.confirm = null } }
         ui.sound?.let { SoundDialog(it) { ui.sound = null } }
         Xmpp.transferResult?.let { text -> NoteDialog(t("Перенос данных"), text) { Xmpp.transferResult = null } }
@@ -418,6 +423,12 @@ private fun PopupMenu(ui: Ui, p: Ui.Popup, w: Dp, h: Dp) {
             when (p) {
                 is Ui.Popup.OnChat -> Column(Modifier.padding(vertical = 6.dp)) {
                     val ch = Xmpp.chat(p.chat.id) ?: p.chat
+                    if (ch.request) {
+                        MenuRow(Ico.CHECK, if (ch.isGroup) t("Вступить") else t("Принять"), onClick = close { Xmpp.acceptRequest(ch.id) })
+                        MenuRow(Ico.TRASH, t("Удалить"), onClick = close { Xmpp.declineRequest(ch.id) })
+                        MenuRow(Ico.BAN, t("Заблокировать"), color = red, onClick = close { ui.askBlock(ch) })
+                        return@Column
+                    }
                     MenuRow(Ico.PIN, if (ch.pinned) t("Открепить") else t("Закрепить"), onClick = close { Xmpp.setChatPinned(ch.id, !ch.pinned) })
                     MenuRow(Ico.MUTE, if (ch.muted) t("Включить звук") else t("Без звука"), onClick = close { Xmpp.setChatMuted(ch.id, !ch.muted) })
                     MenuRow(Ico.ARCHIVE, if (ch.archived) t("Вернуть из архива") else t("В архив"), onClick = close { Xmpp.setChatArchived(ch.id, !ch.archived) })
@@ -444,6 +455,11 @@ private fun PopupMenu(ui: Ui, p: Ui.Popup, w: Dp, h: Dp) {
                     }
                     Box(Modifier.fillMaxWidth().height(1.dp).background(c.divider))
                     Column(Modifier.padding(vertical = 6.dp)) {
+                        // в открытом меню строка меняется сама, когда прочитают
+                        val now = Xmpp.messages(chatId).firstOrNull { it.id == msg.id } ?: msg
+                        if (chatId != Xmpp.myJid && Xmpp.chat(chatId)?.isGroup != true) now.statusNote?.let {
+                            Text(it, color = c.sub, fontSize = 13.sp, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 8.dp))
+                        }
                         MenuRow(Ico.REPLY, t("Ответить"), onClick = close { ui.mode = ComposeMode(reply = msg) })
                         if (msg.outgoing && msg.file == null && !msg.isCall) MenuRow(Ico.EDIT, t("Изменить"), onClick = close { ui.mode = ComposeMode(edit = msg) }) { Text("↑", color = c.sub, fontSize = 13.sp) }
                         if (p.selected.isNotEmpty()) MenuRow(Ico.COPY, t("Копировать выделенное"), onClick = close { copyToClipboard(p.selected, t("Скопировано")) })

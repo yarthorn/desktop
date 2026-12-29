@@ -84,8 +84,8 @@ fun ChatList(
     val c = Tg.colors
     Column(modifier) {
         if (compact) Spacer(Modifier.height(10.dp)) else Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp, top = 12.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (ui.archive) IconBtn(Ico.BACK, t("Назад к чатам")) { ui.archive = false }
-            SearchField(query, { ui.query = it }, if (ui.archive) t("Архив") else t("Поиск"), Modifier.weight(1f).focusRequester(ui.searchFocus))
+            if (ui.archive || ui.requests) IconBtn(Ico.BACK, t("Назад к чатам")) { ui.archive = false; ui.requests = false }
+            SearchField(query, { ui.query = it }, if (ui.requests) t("Запросы") else if (ui.archive) t("Архив") else t("Поиск"), Modifier.weight(1f).focusRequester(ui.searchFocus))
             var at by remember { mutableStateOf(Offset.Zero) }
             Box(Modifier.onGloballyPositioned { at = it.positionInRoot() + Offset(0f, it.size.height + 4f) }) { IconBtn(Ico.EDIT, t("Новый чат или группа")) { ui.popup = Ui.Popup.OnNew(at) } }
         }
@@ -112,16 +112,19 @@ fun ChatList(
             }
         }
         val q = query.trim()
-        val archived = Xmpp.chats.filter { it.archived }
+        val archived = Xmpp.chats.filter { it.archived && !it.request }
         if (archived.isEmpty()) ui.archive = false
+        val requests = Xmpp.chats.count { it.request }
+        if (requests == 0) ui.requests = false
         // поиск по тексту сообщений - после паузы в наборе
         val hits by produceState(emptyList<SearchHit>(), q) { delay(250); value = Xmpp.searchMessages(q) }
-        val shown = if (q.isEmpty()) Xmpp.chats.filter { it.archived == ui.archive }
-        else Xmpp.chats.filter { it.contact.name.contains(q, true) || it.id.contains(q, true) }
+        val shown = if (q.isNotEmpty()) Xmpp.chats.filter { !it.request && (it.contact.name.contains(q, true) || it.id.contains(q, true)) }
+        else if (ui.requests) Xmpp.chats.filter { it.request } else Xmpp.chats.filter { it.archived == ui.archive && !it.request }
         Box(Modifier.weight(1f)) {
             val list = rememberLazyListState()
             LazyColumn(state = list, modifier = Modifier.fillMaxSize().padding(horizontal = 6.dp), contentPadding = PaddingValues(bottom = 8.dp)) {
-                if (q.isEmpty() && !ui.archive && archived.isNotEmpty()) item(key = "archive") { ArchiveRow(archived, compact) { ui.archive = true } }
+                if (q.isEmpty() && !ui.archive && !ui.requests && requests > 0) item(key = "requests") { RequestsRow(requests, compact) { ui.requests = true } }
+                if (q.isEmpty() && !ui.archive && !ui.requests && archived.isNotEmpty()) item(key = "archive") { ArchiveRow(archived, compact) { ui.archive = true } }
                 items(shown, key = { it.id }) { chat -> ChatRow(chat, compact, { onPick(chat.id) }, { onContext(chat, it) }) }
                 if (q.contains('@') && shown.none { it.id == q }) {
                     item { MenuRow(Ico.PLUS, t("Написать: %s", q), height = 48.dp, onClick = { onPick("new:$q") }) }
@@ -131,7 +134,7 @@ fun ChatList(
                     items(hits, key = { "m${it.message.id}" }) { h -> HitRow(h, q) { ui.openAt(h.chatId, h.message.id) } }
                 }
             }
-            if (shown.isEmpty() && hits.isEmpty() && archived.isEmpty() && !compact || q.isNotEmpty() && shown.isEmpty() && hits.isEmpty() && !compact) {
+            if (shown.isEmpty() && hits.isEmpty() && archived.isEmpty() && requests == 0 && !compact || q.isNotEmpty() && shown.isEmpty() && hits.isEmpty() && !compact) {
                 Text(
                     if (q.isEmpty()) t("Чатов пока нет.\nНажмите на карандаш вверху") else t("Ничего не найдено"),
                     color = c.sub, fontSize = 14.sp, lineHeight = 20.sp, textAlign = TextAlign.Center, modifier = Modifier.align(Alignment.Center).padding(16.dp),
@@ -212,7 +215,7 @@ private fun ChatRow(chat: Chat, compact: Boolean, onClick: () -> Unit, onContext
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        if (saved) t(Xmpp.SAVED_NAME) else chat.contact.name, color = c.textPrimary, fontSize = 15.sp,
+                        if (saved) t(Xmpp.SAVED_NAME) else if (chat.request) chat.id else chat.contact.name, color = c.textPrimary, fontSize = 15.sp,
                         fontWeight = if (fresh) FontWeight.SemiBold else FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false),
                     )
                     if (chat.muted) Icon(Ico.MUTE, 14.dp, c.sub, Modifier.padding(start = 4.dp))
@@ -227,7 +230,7 @@ private fun ChatRow(chat: Chat, compact: Boolean, onClick: () -> Unit, onContext
                     when {
                         typing -> t("печатает…")
                         draft -> t("Черновик: ") + chat.draft.replace('\n', ' ')
-                        else -> remember(chat.lastMessage, AppSettings.language) { chat.lastMessage.let { if (it == Xmpp.UNDECRYPTED || it == Xmpp.BEFORE_DEVICE) t(it) else stripStyling(it) } }.ifEmpty { chat.id }
+                        else -> remember(chat.lastMessage, AppSettings.language) { chat.lastMessage.let { if (it == Xmpp.UNDECRYPTED || it == Xmpp.BEFORE_DEVICE) t(it) else stripStyling(it) } }.ifEmpty { if (chat.request) t("Хочет добавить вас в контакты") else chat.id }
                     },
                     color = if (typing) c.accent else if (draft) c.danger else if (fresh) c.textPrimary else c.sub,
                     fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),

@@ -76,7 +76,7 @@ private fun TabButton(ui: Ui, tab: Tab, modifier: Modifier = Modifier) {
     val on = ui.tab == tab
     val src = remember { MutableInteractionSource() }
     val hovered by src.collectIsHoveredAsState()
-    val unread = if (tab == Tab.CHATS && !on) Xmpp.chats.filter { !it.muted }.sumOf { it.unread } else 0
+    val unread = if (tab == Tab.CHATS && !on) Xmpp.chats.filter { !it.muted && !it.request }.sumOf { it.unread } else 0
     Column(modifier.hoverable(src).clickable(src, null) { ui.show(tab) }.padding(vertical = 3.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Box {
             Box(Modifier.size(50.dp, 32.dp).background(if (on) c.pill else if (hovered) c.hover else Color.Transparent, RoundedCornerShape(16.dp)), contentAlignment = Alignment.Center) {
@@ -95,7 +95,7 @@ fun Rail(ui: Ui) {
         Spacer(Modifier.height(4.dp))
         Tab.entries.forEach { TabButton(ui, it, Modifier.fillMaxWidth()) }
         Spacer(Modifier.weight(1f))
-        IconBtn(Ico.LOCK, t("Заблокировать") + ", Ctrl+L") { if (Lock.enabled) Lock.lock() else ui.code = CodeAsk.SET }
+        IconBtn(Ico.LOCK, t("Заблокировать программу") + ", Ctrl+L") { if (Lock.enabled) Lock.lock() else ui.code = CodeAsk.SET }
     }
 }
 
@@ -140,7 +140,7 @@ fun PersonRow(name: String, key: String, image: String?, sub: String, live: Bool
 
 // ------------------------------------------------------------------ контакты
 
-private fun people() = Xmpp.chats.filter { !it.isGroup && it.id != Xmpp.myJid }
+private fun people() = Xmpp.chats.filter { !it.isGroup && it.id != Xmpp.myJid && it.isContact && !it.request }
 
 @Composable
 fun ContactsTab(ui: Ui, single: Boolean, listWidth: Dp) {
@@ -155,7 +155,7 @@ fun ContactsTab(ui: Ui, single: Boolean, listWidth: Dp) {
             .sortedWith(compareByDescending<Chat> { it.contact.online }.thenBy { it.contact.name.lowercase() })
         if (list.isEmpty()) Empty(if (q.isBlank()) t("Контактов пока нет") else t("Ничего не найдено"))
         else LazyColumn(Modifier.weight(1f).padding(horizontal = 6.dp)) {
-            items(list, key = { it.id }) { PersonRow(it.contact.name, it.id, it.contact.avatar, statusLine(it), it.contact.online, chosen?.id == it.id, onClick = { ui.person = it.id }) }
+            items(list, key = { it.id }) { PersonRow(it.contact.name, it.id, it.contact.avatar, statusLine(it), it.contact.online && !closed(it), chosen?.id == it.id, onClick = { ui.person = it.id }) }
         }
     }) { if (chosen == null) Empty(t("Выберите контакт")) else ContactCard(ui, chosen) }
 }
@@ -178,6 +178,7 @@ private fun ContactCard(ui: Ui, chat: Chat) {
                 MenuRow(Ico.SOUND, t("Звук"), height = 50.dp, onClick = { ui.sound = chat.id }) { Value(AppSettings.chatSound(chat.id)?.let(Sounds::title) ?: t("как у всех")) }
                 MenuRow(Ico.KEY, t("Ключи шифрования"), height = 50.dp, onClick = { keys = !keys }) { Icon(if (keys) Ico.DOWN else Ico.RIGHT, 16.dp, c.sub) }
                 if (keys) KeysBlock(chat)
+                PersonActions(ui, chat)
             }
         }
     }
@@ -194,7 +195,7 @@ fun MenuInfo(ico: Ico, title: String, sub: String) = Row(Modifier.fillMaxWidth()
 }
 
 @Composable
-fun Face(chat: Chat, size: Dp, status: String = statusLine(chat), live: Boolean = chat.contact.online) {
+fun Face(chat: Chat, size: Dp, status: String = statusLine(chat), live: Boolean = chat.contact.online && !closed(chat)) {
     val c = Tg.colors
     Avatar(chat.contact.name, size, chat.id, chat.contact.avatar, chat.id == Xmpp.myJid)
     Text(titleOf(chat), color = c.textPrimary, fontSize = 21.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 12.dp, start = 12.dp, end = 12.dp))
@@ -216,7 +217,9 @@ fun KeysBlock(chat: Chat) {
     var peer by remember(chat.id) { mutableStateOf<List<String>?>(null) }
     LaunchedEffect(chat.id, Omemo.supported[chat.id]) { peer = withContext(Dispatchers.IO) { Omemo.fingerprints(chat.id) } }
     Hint(t("Сверьте их с собеседником: если совпадают, переписку никто не подменяет."), Modifier.padding(horizontal = 18.dp))
-    Keys(t("Собеседник"), peer ?: emptyList(), if (peer == null) t("Загружаю…") else t("Ключей нет"))
+    val (new, old) = peer.orEmpty().partition { com.yarthorn.messenger.data.KeyWatch.isFresh(chat.id, it) }
+    if (new.isNotEmpty()) Keys(t("Новый ключ собеседника"), new, "")
+    if (old.isNotEmpty() || new.isEmpty()) Keys(t("Собеседник"), old, if (peer == null) t("Загружаю…") else t("Ключей нет"))
     Keys(t("Этот компьютер"), listOfNotNull(Omemo.ownFingerprint()), t("Ещё не готов"))
     Spacer(Modifier.height(10.dp))
 }

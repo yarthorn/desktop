@@ -10,7 +10,7 @@
 
 ---
 
-Yarthorn is a messenger for XMPP: any server, no phone number. This is the desktop app. It is written in Kotlin, there is no browser inside.
+Yarthorn is a messenger for XMPP: any server, no phone number. You can create an account right in the app. This is the desktop version. It is written in Kotlin, there is no browser inside.
 
 <p align="center"><img src="docs/both.png" alt="The same chat on the computer and on the phone"></p>
 
@@ -32,6 +32,10 @@ Sign in with the same account and both get every new message, encrypted separate
 </table>
 
 <p align="center"><img src="docs/dark.png" alt="Dark theme"></p>
+
+### Strangers
+
+Messages, calls and group invitations from people you don't know go to Requests. Until you accept, they can't see if you are online or have read the message, and their calls don't ring. Blocking works on all your devices.
 
 ### Keyboard
 
@@ -69,10 +73,9 @@ The app is new. Things to keep in mind:
 
 <table>
 <tr><td valign="top" nowrap><b>Audit</b></td><td>Nobody has checked the code independently.</td></tr>
-<tr><td valign="top" nowrap><b>New keys</b></td><td>A contact's new device is trusted automatically.</td></tr>
+<tr><td valign="top" nowrap><b>New keys</b></td><td>You see a notice when a contact gets a new device, but messages are not held back. A new device on your own account is not announced yet.</td></tr>
 <tr><td valign="top" nowrap><b>On disk</b></td><td>Messages and keys are not encrypted by the app, the lock only hides the window. The password is protected by Windows, and on Linux it is in the system password store. If there is no store, it stays in a file and the app says so.</td></tr>
-<tr><td valign="top" nowrap><b>Strangers</b></td><td>Contact requests are accepted automatically, there is no blocking yet.</td></tr>
-<tr><td valign="top" nowrap><b>Your IP</b></td><td>Calls are direct, so the other side can see it. If your server has no STUN, Google's public one is used. The daily check for a new version goes to GitHub, you can turn it off in Settings, About.</td></tr>
+<tr><td valign="top" nowrap><b>Your IP</b></td><td>Calls are direct, so the other side can see it. If your server has no STUN, Google's public one is used. The daily check for a new version goes to GitHub, you can turn it off in Settings, About. The sign-up form loads its server list from yarthorn.github.io, also on GitHub.</td></tr>
 <tr><td valign="top" nowrap><b>Gajim</b></td><td>After importing its keys, don't use both on the same account, encryption will break.</td></tr>
 </table>
 

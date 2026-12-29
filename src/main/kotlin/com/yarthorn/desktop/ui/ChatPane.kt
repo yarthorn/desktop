@@ -112,10 +112,15 @@ fun Modifier.onSecondaryClick(f: (Offset) -> Unit): Modifier = composed {
     }
 }
 
+/** Писать сюда нельзя: запрос ещё не принят или человек заблокирован. */
+fun closed(chat: Chat) = chat.request || !chat.isGroup && chat.id in com.yarthorn.messenger.data.Blocked
+
 fun titleOf(chat: Chat) = if (chat.id == Xmpp.myJid) t(Xmpp.SAVED_NAME) else chat.contact.name
 
 fun statusLine(chat: Chat): String = when {
     chat.id == Xmpp.myJid -> t("заметки и файлы для себя")
+    chat.request -> t("запрос")
+    chat.id in com.yarthorn.messenger.data.Blocked -> t("Заблокирован")
     Xmpp.typing[chat.id] == true -> t("печатает…")
     chat.isGroup -> Xmpp.groupMembers[chat.id]?.let { m -> t("участников: %s, в сети: %s", m.size, m.count { it.online }) } ?: t("группа")
     chat.contact.online -> t("в сети")
@@ -140,7 +145,7 @@ fun ChatPane(ui: Ui, chat: Chat, onBack: (() -> Unit)?, modifier: Modifier = Mod
             }
         }
     }
-    Box(modifier.dragAndDropTarget({ it.dragData() is DragData.FilesList }, drop)) {
+    Box(modifier.dragAndDropTarget({ !closed(chat) && it.dragData() is DragData.FilesList }, drop)) {
         Column(Modifier.fillMaxSize()) {
             val messages = Xmpp.messages(chat.id)
             if (ui.selected.isNotEmpty()) SelectionBar(ui, chat, messages) else Header(ui, chat, onBack)
@@ -149,7 +154,9 @@ fun ChatPane(ui: Ui, chat: Chat, onBack: (() -> Unit)?, modifier: Modifier = Mod
             PinnedBar(ui, chat, messages)
             if (chat.isGroup) LaunchedEffect(chat.id, Xmpp.state) { if (Xmpp.state == ConnState.ONLINE) Xmpp.prepareKeys(chat.id) }
             key(chat.id) { MessageList(ui, chat, messages, Modifier.weight(1f)) }
-            key(chat.id) { Composer(ui, chat) { messages.lastOrNull { it.outgoing && it.file == null && !it.isCall } } }
+            if (chat.request) RequestBar(ui, chat)
+            else if (!chat.isGroup && chat.id in com.yarthorn.messenger.data.Blocked) BlockedBar(chat.id)
+            else key(chat.id) { Composer(ui, chat) { messages.lastOrNull { it.outgoing && it.file == null && !it.isCall } } }
         }
         if (dragging) Box(Modifier.fillMaxSize().background(c.surface.copy(alpha = 0.92f)), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -176,9 +183,9 @@ private fun Header(ui: Ui, chat: Chat, onBack: (() -> Unit)?) {
                 Text(titleOf(chat), color = c.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if ((chat.omemo || saved) && Omemo.supported[chat.id] == true) Icon(Ico.LOCK, 13.dp, c.sub, Modifier.padding(start = 5.dp))
             }
-            Text(statusLine(chat), color = if (chat.contact.online || Xmpp.typing[chat.id] == true) c.accent else c.sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(statusLine(chat), color = if (chat.contact.online && !closed(chat) || Xmpp.typing[chat.id] == true) c.accent else c.sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        if (!chat.isGroup && !saved) {
+        if (!chat.isGroup && !saved && !chat.request) {
             IconBtn(Ico.PHONE, t("Позвонить")) { CallManager.start(chat.id, false) }
             IconBtn(Ico.VIDEO, t("Видеозвонок")) { CallManager.start(chat.id, true) }
         }

@@ -153,7 +153,7 @@ fun Bubble(ui: Ui, chat: Chat, m: Message, joined: Boolean, tail: Boolean, highl
             if (m.outgoing) Spacer(Modifier.weight(1f))
         }
         // в группе рядом с последним сообщением человека его фото, у остальных место под него
-        if (chat.isGroup && !m.outgoing) {
+        if (chat.isGroup && !m.outgoing && m.sender != null) {
             val jid = Xmpp.nickOwners["${chat.id}/${m.sender}"]
                 ?: Xmpp.groupMembers[chat.id]?.firstOrNull { it.jid != null && Xmpp.chat(it.jid)?.contact?.name == m.sender }?.jid ?: m.sender.orEmpty()
             Box(Modifier.align(Alignment.Bottom).width(42.dp)) { if (tail) Avatar(m.sender.orEmpty(), 34.dp, jid, Xmpp.chat(jid)?.contact?.avatar) }
@@ -344,7 +344,7 @@ private fun CallNote(chat: Chat, m: Message, ink: Color, meta: Color) {
 /** Скачивается само, когда сообщение на экране (если не выключено в настройках). */
 @Composable
 private fun AutoLoad(chat: Chat, m: Message) {
-    if (AppSettings.autoLoad && localOf(m) == null) LaunchedEffect(m.id, m.file?.url) { Xmpp.localFile(chat.id, m, AUTO_LIMIT) }
+    if (AppSettings.autoLoad && !chat.request && localOf(m) == null) LaunchedEffect(m.id, m.file?.url) { Xmpp.localFile(chat.id, m, AUTO_LIMIT) }
 }
 
 @Composable

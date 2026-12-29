@@ -59,6 +59,7 @@ import java.util.concurrent.ConcurrentHashMap
 /** Значки из макета: контуры в сетке 20×20. */
 enum class Ico(internal val d: String, internal val fill: Boolean = false, internal val grid: Float = 20f) {
     MENU("M3 5.5H17M3 10H17M3 14.5H17"),
+    BAN("M17 10A7 7 0 1 1 3 10A7 7 0 1 1 17 10M5.1 5.1L14.9 14.9"),
     SEARCH("M14.2 9A5.2 5.2 0 1 1 3.8 9A5.2 5.2 0 1 1 14.2 9M13 13L17 17"),
     PANEL("M5 4H15A2 2 0 0 1 17 6V14A2 2 0 0 1 15 16H5A2 2 0 0 1 3 14V6A2 2 0 0 1 5 4M12.5 4V16"),
     CLOSE("M5 5L15 15M15 5L5 15"),

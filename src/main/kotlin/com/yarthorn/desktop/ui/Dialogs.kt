@@ -74,7 +74,7 @@ fun ForwardDialog(ui: Ui, from: String, list: List<com.yarthorn.messenger.data.M
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
     val saved = remember { Xmpp.chat(Xmpp.myJid) }
-    val shown = (listOfNotNull(saved) + Xmpp.chats.filter { it.id != Xmpp.myJid }).filter { titleOf(it).contains(q.trim(), true) || it.id.contains(q.trim(), true) }
+    val shown = (listOfNotNull(saved) + Xmpp.chats.filter { it.id != Xmpp.myJid && !it.request }).filter { titleOf(it).contains(q.trim(), true) || it.id.contains(q.trim(), true) }
     fun go(to: Chat) {
         ui.forward = null
         ui.selected.clear()
@@ -91,7 +91,7 @@ fun ForwardDialog(ui: Ui, from: String, list: List<com.yarthorn.messenger.data.M
 private fun PeoplePicker(chosen: MutableList<String>, except: Set<String>) {
     var q by remember { mutableStateOf("") }
     val t = q.trim()
-    val people = Xmpp.chats.filter { !it.isGroup && it.id != Xmpp.myJid && it.id !in except && (it.contact.name.contains(t, true) || it.id.contains(t, true)) }.sortedBy { it.contact.name.lowercase() }
+    val people = Xmpp.chats.filter { !it.isGroup && !it.request && it.id != Xmpp.myJid && it.id !in except && (it.contact.name.contains(t, true) || it.id.contains(t, true)) }.sortedBy { it.contact.name.lowercase() }
     fun toggle(id: String) { if (!chosen.remove(id)) chosen.add(id) }
     Field(q, { q = it }, t("Кого добавить: имя или адрес"), Modifier.fillMaxWidth().padding(horizontal = 20.dp))
     LazyColumn(Modifier.heightIn(max = 260.dp)) {

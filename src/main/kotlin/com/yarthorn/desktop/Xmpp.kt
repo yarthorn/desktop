@@ -15,6 +15,9 @@ import com.yarthorn.messenger.calls.JINGLE_NS
 import com.yarthorn.messenger.calls.JMI_NS
 import com.yarthorn.messenger.calls.RawJingleIq
 import com.yarthorn.messenger.calls.RawJingleProvider
+import com.yarthorn.messenger.data.Archive
+import com.yarthorn.messenger.data.Blocked
+import com.yarthorn.messenger.data.KeyWatch
 import com.yarthorn.messenger.data.AppSettings
 import com.yarthorn.messenger.data.Attachment
 import com.yarthorn.messenger.data.Chat
@@ -48,6 +51,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -72,6 +76,7 @@ import org.jivesoftware.smack.packet.StanzaError
 import org.jivesoftware.smack.provider.ProviderManager
 import org.jivesoftware.smack.roster.Roster
 import org.jivesoftware.smack.roster.RosterListener
+import org.jivesoftware.smack.roster.SubscribeListener
 import org.jivesoftware.smack.sasl.SASLErrorException
 import org.jivesoftware.smack.tcp.XMPPTCPConnection
 import org.jivesoftware.smack.tcp.XMPPTCPConnectionConfiguration
@@ -225,6 +230,8 @@ object Xmpp {
         // в конец списка: всё, что умеет стандартная Java, делает она; BouncyCastle нужен только для OMEMO в Smack
         java.security.Security.addProvider(org.bouncycastle.jce.provider.BouncyCastleProvider())
         Omemo.setupService(Context(AppDirs.home))
+        KeyWatch.init(AppSettings::get, AppSettings::put)
+        Blocked.init(AppSettings::get, AppSettings::put)
         ProviderManager.addIQProvider("jingle", JINGLE_NS, RawJingleProvider())
         CallManager.init { connection }
         AppDirs.file("tmp").deleteRecursively()
@@ -304,6 +311,14 @@ object Xmpp {
         AppSettings.put("myName", null)
         myName = ""
         AppSettings.put("syncMark", null)
+        AppSettings.forgetAccount()
+        AppSettings.put("blocked", null)
+        AppSettings.put("blockedLater", null)
+        Blocked.reset()
+        rosterJids = emptySet()
+        waitingKeys.clear()
+        unreachable.clear()
+        askedForKeys.clear()
         AppSettings.put("myAvatar", null)
         chats.clear()
         messages.clear()
@@ -341,12 +356,13 @@ object Xmpp {
             var backoff = 3_000L
             while (true) {
                 try {
-                    connect(jid, password)
+                    connect(jid, password) { isActive }
                     if (firstLogin && !Account.save(connection!!.user.asBareJid().toString(), password)) {
                         onMain { showToast(t("В системе нет хранилища паролей, поэтому пароль сохранён в файле без шифрования")) }
                     }
                     return@launch
                 } catch (e: Exception) {
+                    if (!isActive) return@launch // начали новый вход
                     if (stopped) return@launch
                     Log.w(TAG, "connect failed", e)
                     if (firstLogin || e is SASLErrorException || e is XmppStringprepException) {
@@ -373,7 +389,7 @@ object Xmpp {
         return "Yarthorn-PC-$id"
     }
 
-    private fun connect(jid: String, password: String) {
+    private fun connect(jid: String, password: String, wanted: () -> Boolean) {
         DirectTls.install()
         val sockets = DirectTls.Sockets(JidCreate.bareFrom(jid).domain.toString())
         val config = XMPPTCPConnectionConfiguration.builder()
@@ -389,7 +405,9 @@ object Xmpp {
         setupCarbons(conn)
 
         val roster = Roster.getInstanceFor(conn)
-        roster.subscriptionMode = Roster.SubscriptionMode.accept_all
+        roster.subscriptionMode = Roster.SubscriptionMode.manual
+        roster.addSubscribeListener { from, _ -> onSubscribe(from.asBareJid().toString()) }
+        Blocked.listen(conn) { jid -> onMain { if (chat(jid)?.request == true) declineRequest(jid) } }
         roster.addRosterListener(object : RosterListener {
             override fun entriesAdded(addresses: Collection<Jid>) = publishRoster(roster)
             override fun entriesUpdated(addresses: Collection<Jid>) {
@@ -400,7 +418,7 @@ object Xmpp {
                     flushPending(conn)
                 }
             }
-            override fun entriesDeleted(addresses: Collection<Jid>) = Unit
+            override fun entriesDeleted(addresses: Collection<Jid>) = publishRoster(roster)
             override fun presenceChanged(presence: Presence) {
                 val bare = presence.from.asBareJid()
                 val online = roster.getPresence(bare).isAvailable
@@ -413,6 +431,7 @@ object Xmpp {
 
         ChatManager.getInstanceFor(conn).addIncomingListener { from, message, _ ->
             val ts = arrivals.of(message)
+            if (from.toString() in Blocked) return@addIncomingListener
             if (Omemo.hasOmemo(message)) {
                 // зашифрованные отдаёт Omemo; если он ещё не готов - сообщение догрузится из архива (syncArchive после запуска)
                 return@addIncomingListener
@@ -429,9 +448,10 @@ object Xmpp {
             addFeature(MARKERS_NS)
             CallManager.FEATURES.forEach(::addFeature)
             addFeature("$AVATAR_META_NS+notify")
+            addFeature("$BOOKMARKS_NS+notify") // группы с других своих устройств
         }
         DeliveryReceiptManager.getInstanceFor(conn).apply {
-            autoReceiptMode = DeliveryReceiptManager.AutoReceiptMode.always
+            autoReceiptMode = DeliveryReceiptManager.AutoReceiptMode.ifIsSubscribed // незнакомым не выдаём, что мы здесь
             autoAddDeliveryReceiptRequests()
             addReceiptReceivedListener { from, _, receiptId, _ ->
                 io.launch { markDelivered(from.asBareJid().toString(), receiptId) }
@@ -454,10 +474,12 @@ object Xmpp {
                 io.launch {
                     tellClientState(conn, clientActive)
                     if (!resumed) {
+                        synced = false
                         staleRooms.addAll(groupIds)
                         enableCarbons(conn)
-                        syncArchive(conn)
+                        Blocked.sync(conn)
                     }
+                    syncArchive(conn) // если уже догружено - ничего не делает
                     flushPending(conn)
                     startGroups(conn)
                 }
@@ -475,11 +497,17 @@ object Xmpp {
             }
         })
 
+        synced = false
         try {
             conn.connect().login()
         } catch (e: Exception) {
             runCatching { conn.disconnect() }
             throw e
+        }
+        // пока входили, начали новый вход: две связи с одними ключами OMEMO крадут друг у друга сообщения
+        if (!wanted()) {
+            runCatching { conn.disconnect() }
+            throw kotlinx.coroutines.CancellationException("replaced")
         }
         if (stopped) {
             runCatching { conn.disconnect() }
@@ -525,6 +553,7 @@ object Xmpp {
                 io.launch { handleChatMessage(from, msg, outgoing = from == me, ts = ts, fallbackId = null, decrypted = body) }
             }
             omemoTried = true
+            Blocked.sync(conn)
             if (Omemo.ready && AppSettings.get("omemoSince") == null) {
                 AppSettings.put("omemoSince", System.currentTimeMillis().toString())
             }
@@ -735,8 +764,11 @@ object Xmpp {
         markRead(chatId)
         requestLastSeen(chatId)
         io.launch {
-            if (!Omemo.ready) return@launch
-            if (!isGroup(chatId)) { Omemo.contactSupports(chatId); return@launch }
+            if (!Omemo.ready || chat(chatId)?.request == true) return@launch
+            if (!isGroup(chatId)) {
+                if (Omemo.contactSupports(chatId) && waitingKeys[chatId] == true) connection?.let { flushPending(it, only = chatId) }
+                return@launch
+            }
             val conn = connection?.takeIf { groupJoined(it, chatId) } ?: return@launch
             runCatching { Omemo.mucSupports(mucOf(conn, chatId)) }.onSuccess { r -> onMain { Omemo.supported[chatId] = r } }
         }
@@ -764,17 +796,35 @@ object Xmpp {
                 online = roster.getPresence(e.jid).isAvailable,
             )
         }
-        onMain {
-            for (c in contacts) {
-                val i = chats.indexOfFirst { it.id == c.jid }
-                val updated = if (i >= 0) chats[i].copy(contact = c.copy(avatar = chats[i].contact.avatar)) else Chat(c.jid, c, "")
-                if (i >= 0) chats[i] = updated else chats.add(updated)
-                saveChat(updated)
+        rosterJids = contacts.map { it.jid }.toSet()
+        val whole = roster.isLoaded
+        onMain { mergeRoster(contacts, whole) }
+    }
+
+    /** [whole] - список полный: кого в нём нет, тот больше не контакт (удалили на другом устройстве). */
+    private fun mergeRoster(contacts: List<Contact>, whole: Boolean) {
+        if (whole) {
+            val here = contacts.map { it.jid }.toSet()
+            for (c in chats.filter { it.isContact && !it.isGroup && it.id != myJid && it.id !in here }) {
+                if (c.lastMessage.isEmpty() && c.draft.isEmpty()) {
+                    chats.removeAll { it.id == c.id }
+                    io.launch { chatWrites.withLock { db.chats().delete(c.id) } }
+                } else {
+                    val k = chats.indexOfFirst { it.id == c.id }
+                    chats[k] = c.copy(isContact = false, contact = c.contact.copy(online = false))
+                    saveChat(chats[k])
+                }
             }
-            val sorted = chats.sortedWith(chatOrder)
-            chats.clear()
-            chats.addAll(sorted)
         }
+        for (c in contacts) {
+            val i = chats.indexOfFirst { it.id == c.jid }
+            val updated = if (i >= 0) chats[i].copy(request = false, isContact = true, contact = c.copy(avatar = chats[i].contact.avatar)) else Chat(c.jid, c, "")
+            if (i >= 0) chats[i] = updated else chats.add(updated)
+            saveChat(updated)
+        }
+        val sorted = chats.sortedWith(chatOrder)
+        chats.clear()
+        chats.addAll(sorted)
     }
 
     private fun setOnline(jid: String, online: Boolean) {
@@ -793,8 +843,10 @@ object Xmpp {
         }
         val id = bare.toString()
         if (id == myJid) return Result.success(openSaved())
+        if (id in Blocked) setBlocked(id, false)
+        if (chat(id)?.request == true) { acceptRequest(id); return Result.success(id) }
         if (chat(id) == null) {
-            val c = Chat(id, Contact(id, bare.localpart.toString()), "", sortKey = System.currentTimeMillis())
+            val c = Chat(id, Contact(id, bare.localpart.toString()), "", sortKey = System.currentTimeMillis(), isContact = false)
             chats.add(chats.count { it.pinned }, c)
             saveChat(c)
         }
@@ -823,6 +875,7 @@ object Xmpp {
     fun setChatMuted(id: String, v: Boolean) = updateChat(id) { it.copy(muted = v) }
     fun setChatOmemo(id: String, v: Boolean) {
         updateChat(id) { it.copy(omemo = v) }
+        AppSettings.setPlainOk(id, false)
         connection?.let { conn -> io.launch { flushPending(conn, groups = isGroup(id)) } }
     }
 
@@ -874,21 +927,83 @@ object Xmpp {
 
     private enum class Crypto { ENCRYPT, PLAIN, WAIT, REFUSE }
 
+    /** Чаты, где сообщения стоят: ключей нет, а писать открыто человек не разрешал. В чате про это плашка. */
+    val waitingKeys = androidx.compose.runtime.mutableStateMapOf<String, Boolean>()
+
+    /** Устройства в списке есть, а ключей сервер не отдал ни к одному: чат → до какого времени так считаем. */
+    private val unreachable = ConcurrentHashMap<String, Long>()
+
     /**
-     * Как отправлять. Если переписка уже была зашифрована, а сейчас ключей нет, открытым текстом молча не шлём:
-     * сообщение остаётся в очереди, пока шифрование не заработает или его не выключат в информации о чате.
+     * Как отправлять (правила те же, что на телефоне). Открытым текстом - только если шифрование в чате выключено,
+     * человек сам разрешил писать без ключей или это группа, где шифрования никогда не было (открытая).
      */
     private suspend fun cryptoFor(conn: XMPPTCPConnection, chatId: String): Crypto {
         // «Избранное» шифруем всегда: для других своих устройств (телефона)
-        if (chatId == myJid) return if (Omemo.ready) Crypto.ENCRYPT else if (omemoTried) Crypto.REFUSE else Crypto.WAIT
+        if (chatId == myJid) return if (Omemo.ready) Crypto.ENCRYPT else Crypto.WAIT
         if (chat(chatId)?.omemo == false) return Crypto.PLAIN
         if (!omemoTried) return Crypto.WAIT
-        val ok = Omemo.ready && if (isGroup(chatId)) {
+        val plainOk = AppSettings.plainOk(chatId)
+        val dead = (unreachable[chatId] ?: 0L) > System.currentTimeMillis()
+        val ok = Omemo.ready && !(dead && plainOk) && if (isGroup(chatId)) {
             runCatching { Omemo.mucSupports(mucOf(conn, chatId)) }.getOrDefault(false).also { r -> onMain { Omemo.supported[chatId] = r } }
         } else {
-            Omemo.contactSupports(chatId) || awaitKeys(conn, chatId)
+            Omemo.contactSupports(chatId) || (!plainOk && awaitKeys(conn, chatId))
         }
-        return if (ok) Crypto.ENCRYPT else if (db.messages().countEncrypted(chatId) > 0) Crypto.REFUSE else Crypto.PLAIN
+        return when {
+            ok -> Crypto.ENCRYPT
+            plainOk -> Crypto.PLAIN
+            isGroup(chatId) && db.messages().countEncrypted(chatId) == 0 -> Crypto.PLAIN
+            else -> Crypto.REFUSE
+        }
+    }
+
+    /**
+     * Можно ли отправлять сейчас: true - зашифровать, false - открытым текстом, null - сообщение остаётся в очереди.
+     * [quiet] - досылаем очередь: не беспокоим человека и не запускаем её ещё раз.
+     */
+    private suspend fun encryptNow(conn: XMPPTCPConnection, chatId: String, quiet: Boolean): Boolean? {
+        val crypto = cryptoFor(conn, chatId)
+        if (crypto == Crypto.WAIT) return null
+        if (crypto == Crypto.REFUSE) {
+            holdForKeys(chatId, quiet)
+            return null
+        }
+        if (waitingKeys.remove(chatId) != null && !quiet) {
+            // раньше здесь ждали другие сообщения: отправим всё по порядку вместе с этим
+            io.launch { flushPending(conn, groups = isGroup(chatId), only = chatId) }
+            return null
+        }
+        return crypto == Crypto.ENCRYPT
+    }
+
+    private val retrying: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Ключи могут появиться и сами по себе: собеседник только что вошёл, сервер не ответил. Пробуем ещё несколько раз. */
+    private fun retryLater(chatId: String) {
+        if (!retrying.add(chatId)) return
+        io.launch {
+            try {
+                for (pause in listOf(10_000L, 30_000L, 120_000L, 600_000L)) {
+                    delay(pause)
+                    if (waitingKeys[chatId] != true) break
+                    connection?.let { flushPending(it, groups = isGroup(chatId), only = chatId) }
+                }
+            } finally {
+                retrying.remove(chatId)
+            }
+        }
+    }
+
+    private fun holdForKeys(chatId: String, quiet: Boolean) {
+        waitingKeys[chatId] = true
+        retryLater(chatId)
+        if (!quiet && openChat != chatId) showToast(t("Не отправлено: нет ключей шифрования. Откройте чат, чтобы решить, что делать"))
+    }
+
+    /** Человек разрешил писать в этот чат без шифрования, пока ключей нет. Появятся - шифрование включится само. */
+    fun allowPlain(chatId: String) {
+        AppSettings.setPlainOk(chatId, true)
+        connection?.let { conn -> io.launch { flushPending(conn, groups = isGroup(chatId), only = chatId) } }
     }
 
     /** Ключи OMEMO сервер показывает только взаимным контактам. true - подписки не было, запрос отправлен. */
@@ -962,32 +1077,25 @@ object Xmpp {
 
     private suspend fun transmit(
         conn: XMPPTCPConnection, chatId: String, localId: Long, stanzaId: String,
-        text: String, replyText: String? = null, replyTo: Message? = null, isFile: Boolean = false,
-    ) = queueOf(chatId).withLock { transmitNow(conn, chatId, localId, stanzaId, text, replyText, replyTo, isFile) }
+        text: String, replyText: String? = null, replyTo: Message? = null, isFile: Boolean = false, quiet: Boolean = false,
+    ) = queueOf(chatId).withLock { transmitNow(conn, chatId, localId, stanzaId, text, replyText, replyTo, isFile, quiet) }
 
     private suspend fun transmitNow(
         conn: XMPPTCPConnection, chatId: String, localId: Long, stanzaId: String,
-        text: String, replyText: String?, replyTo: Message?, isFile: Boolean,
+        text: String, replyText: String?, replyTo: Message?, isFile: Boolean, quiet: Boolean = false,
     ) {
         if (!conn.isAuthenticated) return
         if (isGroup(chatId) && !groupJoined(conn, chatId)) return
         if (!sending.add(localId)) return // уже отправляется (например, из очереди после переподключения)
         try {
-            val crypto = cryptoFor(conn, chatId)
-            if (crypto == Crypto.WAIT) return
-            if (crypto == Crypto.REFUSE) {
-                val asked = !isGroup(chatId) && ensureSubscribed(conn, chatId)
-                showToast(
-                    if (asked) t("Сообщение уйдёт, когда собеседник подтвердит контакт: пока его ключи шифрования не видны")
-                    else t("Не отправлено: шифрование сейчас недоступно. Его можно выключить в информации о чате"),
-                )
-                return
-            }
-            val encrypt = crypto == Crypto.ENCRYPT
+            // пока ждали очереди, его уже могли отправить или удалить
+            if (db.messages().byId(localId)?.status != MessageStatus.SENDING.ordinal) return
+            val encrypt = encryptNow(conn, chatId, quiet) ?: return
             if (isFile && !encrypt && Omemo.isAesgcm(text)) {
                 // файл загрузили зашифрованным, а шифрование тем временем выключили: в ссылке ключ, открыто её не шлём
-                // загрузим заново при следующей отправке очереди
+                // загрузим заново
                 db.messages().setFileUrl(localId, null)
+                io.launch { flushPending(conn, groups = isGroup(chatId), only = chatId) }
                 return
             }
             val body = withQuote(text, replyText)
@@ -1021,6 +1129,8 @@ object Xmpp {
             val (stanza, missed) = if (encrypt) encryptFor(conn, chatId, body, builder) else builder.build() to null
             conn.sendStanza(stanza)
             if (encrypt) {
+                unreachable.remove(chatId)
+                AppSettings.setPlainOk(chatId, false) // ключи появились: дальше снова только зашифрованным
                 noteMissed(chatId, localId, missed)
                 db.messages().setEncrypted(localId)
                 onMain { updateInList(chatId, localId) { it.copy(encrypted = true) } }
@@ -1028,10 +1138,9 @@ object Xmpp {
             raiseStatus(chatId, localId, MessageStatus.SENT)
         } catch (e: Omemo.NoReachableDevicesException) {
             Log.w(TAG, "not sent: ${e.message}")
-            showToast(
-                if (isGroup(chatId)) t("Не отправлено: в группе ни у кого не нашлись ключи шифрования. Его можно выключить в информации о чате")
-                else t("Сообщение ждёт: ключи собеседника сейчас недоступны"),
-            )
+            unreachable[chatId] = System.currentTimeMillis() + 10 * 60_000L
+            if (AppSettings.plainOk(chatId)) io.launch { flushPending(conn, groups = isGroup(chatId), only = chatId) }
+            else holdForKeys(chatId, quiet)
         } catch (e: Exception) {
             Log.w(TAG, "send failed, will retry after reconnect", e)
         } finally {
@@ -1040,15 +1149,20 @@ object Xmpp {
     }
 
     /** Отправить всё, что застряло, пока не было связи. Личные и группы - раздельно: в группы сначала надо войти. */
-    private suspend fun flushPending(conn: XMPPTCPConnection, groups: Boolean = false) {
+    private suspend fun flushPending(conn: XMPPTCPConnection, groups: Boolean = false, only: String? = null) {
+        val stopped = HashSet<String>()
         for (p in db.messages().pending()) {
-            if (isGroup(p.chatJid) != groups) continue
+            if (isGroup(p.chatJid) != groups || only != null && p.chatJid != only) continue
+            // ключей нет - остальные в этом чате тоже ждут, незачем спрашивать сервер о каждом
+            if (p.chatJid in stopped) continue
             if (p.fileName != null) {
-                uploadAndSend(conn, p)
+                uploadAndSend(conn, p, quiet = true)
+                if (waitingKeys[p.chatJid] == true) stopped.add(p.chatJid)
                 continue
             }
             val replyTo = p.replyId?.let { db.messages().byStanza(p.chatJid, it)?.toModel() }
-            transmit(conn, p.chatJid, p.id, p.stanzaId ?: continue, p.body, p.replyText, replyTo)
+            transmit(conn, p.chatJid, p.id, p.stanzaId ?: continue, p.body, p.replyText, replyTo, quiet = true)
+            if (waitingKeys[p.chatJid] == true) stopped.add(p.chatJid)
         }
     }
 
@@ -1060,14 +1174,20 @@ object Xmpp {
             refreshChatPreview(chatId)
             val conn = connection ?: return@launch
             val original = m.stanzaId ?: return@launch
+            if (db.messages().byId(m.id)?.status == MessageStatus.SENDING.ordinal) return@launch // ещё не ушло: уйдёт сразу исправленным
             runCatching {
                 val body = withQuote(newText, m.replyText)
                 val builder = StanzaBuilder.buildMessage(UUID.randomUUID().toString())
                     .to(JidCreate.entityBareFrom(chatId))
                     .ofType(typeFor(chatId))
                     .addExtension(StandardExtensionElement.builder("replace", CORRECT_NS).addAttribute("id", original).build())
-                if (m.encrypted && !Omemo.ready) return@launch
-                val (stanza, missed) = if (m.encrypted) encryptFor(conn, chatId, body, builder) else builder.setBody(body).build() to null
+                // старое открытое сообщение в чате, где шифрование уже есть, правим тоже зашифрованным
+                val crypto = if (m.encrypted) Crypto.ENCRYPT else cryptoFor(conn, chatId)
+                if (crypto == Crypto.WAIT || crypto == Crypto.REFUSE || crypto == Crypto.ENCRYPT && !Omemo.ready) {
+                    showToast(t("Правка не отправлена: нет ключей шифрования"))
+                    return@launch
+                }
+                val (stanza, missed) = if (crypto == Crypto.ENCRYPT) encryptFor(conn, chatId, body, builder) else builder.setBody(body).build() to null
                 conn.sendStanza(stanza)
                 noteMissed(chatId, m.id, missed)
             }.onFailure {
@@ -1081,10 +1201,11 @@ object Xmpp {
         messages[chatId]?.removeAll { it.id == m.id }
         if (Player.id == m.id) Player.stop()
         io.launch {
+            val sent = db.messages().byId(m.id)?.status != MessageStatus.SENDING.ordinal
             db.messages().markDeleted(m.id)
             attachmentDir(m.id).deleteRecursively()
             refreshChatPreview(chatId)
-            if (!forEveryone || !m.outgoing) return@launch
+            if (!forEveryone || !m.outgoing || !sent) return@launch
             val conn = connection ?: return@launch
             val sid = m.stanzaId ?: return@launch
             runCatching {
@@ -1157,6 +1278,7 @@ object Xmpp {
     }
 
     fun toggleReaction(chatId: String, m: Message, emoji: String) {
+        if (chat(chatId)?.request == true) return
         val targetId = m.stanzaId ?: return
         val mine = m.reactions.filterValues { "me" in it }.keys
         val newMine = if (emoji in mine) mine - emoji else (mine + emoji).toList().takeLast(3).toSet()
@@ -1181,6 +1303,10 @@ object Xmpp {
     }
 
     private fun handleReactions(stanza: Stanza, conn: XMPPTCPConnection) {
+        io.launch { applyReactions(stanza, conn) }
+    }
+
+    private suspend fun applyReactions(stanza: Stanza, conn: XMPPTCPConnection) {
         val xml = extXml(stanza, "reactions", REACTIONS_NS)
         if (xml.isEmpty()) return
         val targetId = Regex("""\bid=['"]([^'"]+)['"]""").find(xml)?.groupValues?.get(1) ?: return
@@ -1200,12 +1326,10 @@ object Xmpp {
             peer = fromBare
             who = "peer"
         }
-        io.launch {
-            val target = db.messages().byStanza(peer, targetId) ?: return@launch
-            val updated = mergeReactions(decodeReactions(target.reactions), who, emojis)
-            db.messages().setReactions(target.id, encodeReactions(updated))
-            onMain { updateInList(peer, target.id) { it.copy(reactions = updated) } }
-        }
+        val target = db.messages().byStanza(peer, targetId) ?: return
+        val updated = mergeReactions(decodeReactions(target.reactions), who, emojis)
+        db.messages().setReactions(target.id, encodeReactions(updated))
+        onMain { updateInList(peer, target.id) { it.copy(reactions = updated) } }
     }
 
     private fun mergeReactions(current: Map<String, Set<String>>, who: String, emojis: Set<String>): Map<String, Set<String>> {
@@ -1220,6 +1344,11 @@ object Xmpp {
     }
 
     private fun handleDisplayed(stanza: Stanza, conn: XMPPTCPConnection) {
+        val at = (stanza as? StanzaMessage)?.let { DelayInformation.from(it)?.stamp?.time } ?: System.currentTimeMillis()
+        io.launch { applyDisplayed(stanza, conn, at) }
+    }
+
+    private suspend fun applyDisplayed(stanza: Stanza, conn: XMPPTCPConnection, at: Long) {
         val from = stanza.from?.asBareJid() ?: return
         val ext: ExtensionElement? = stanza.getExtension("displayed", MARKERS_NS)
         val id = when (ext) {
@@ -1230,14 +1359,11 @@ object Xmpp {
         if (from == conn.user.asBareJid()) {
             // прочитали на телефоне - гасим счётчик и здесь
             val peer = stanza.to?.asBareJid()?.toString() ?: return
-            io.launch {
-                val m = db.messages().byStanza(peer, id) ?: return@launch
-                if (db.messages().lastIncoming(peer)?.id != m.id) return@launch
-                onMain { updateUnread(peer, 0) }
-            }
+            val m = db.messages().byStanza(peer, id) ?: return
+            if (db.messages().lastIncoming(peer)?.id == m.id) onMain { updateUnread(peer, 0) }
             return
         }
-        io.launch { markReadByPeer(from.toString(), id) }
+        markReadByPeer(from.toString(), id, at)
     }
 
     private fun updateUnread(chatId: String, n: Int) {
@@ -1248,15 +1374,15 @@ object Xmpp {
         }
     }
 
-    private suspend fun markReadByPeer(chatId: String, stanzaId: String) {
+    private suspend fun markReadByPeer(chatId: String, stanzaId: String, at: Long) {
         val m = db.messages().byStanza(chatId, stanzaId) ?: return
-        db.messages().markReadUpTo(chatId, m.timestamp)
+        db.messages().markReadUpTo(chatId, m.timestamp, at)
         onMain {
             messages[chatId]?.let { list ->
                 for (k in list.indices) {
                     val x = list[k]
                     if (x.outgoing && x.timestamp <= m.timestamp && x.status != MessageStatus.SENDING && x.status < MessageStatus.READ) {
-                        list[k] = x.copy(status = MessageStatus.READ)
+                        list[k] = x.copy(status = MessageStatus.READ, readAt = x.readAt ?: at)
                     }
                 }
             }
@@ -1266,7 +1392,7 @@ object Xmpp {
     }
 
     private suspend fun sendDisplayed(chatId: String) {
-        if (isGroup(chatId) || chatId == myJid) return
+        if (chat(chatId)?.request == true || isGroup(chatId) || chatId == myJid) return
         val conn = connection ?: return
         if (!conn.isAuthenticated) return
         val id = db.messages().lastIncoming(chatId)?.stanzaId ?: return
@@ -1296,7 +1422,7 @@ object Xmpp {
     val lastSeen = mutableStateMapOf<String, Long>()
 
     private fun requestLastSeen(jid: String) {
-        if (isGroup(jid) || jid == myJid || chat(jid)?.contact?.online == true) return
+        if (isGroup(jid) || jid == myJid || chat(jid)?.let { it.contact.online || it.request } == true) return
         val conn = connection?.takeIf { it.isAuthenticated } ?: return
         io.launch {
             runCatching {
@@ -1315,7 +1441,12 @@ object Xmpp {
         encrypted: Boolean = false, notify: Boolean = true, sender: String? = null, replyId: String? = null, isCall: Boolean = false,
     ) {
         val m = storeLock.withLock {
-            if (stanzaId != null && db.messages().countStanza(peer, stanzaId) > 0) return
+            if (stanzaId != null && db.messages().countStanza(peer, stanzaId) > 0) {
+                // живое сообщение и его копия из архива приходят вместе, а расшифровать можно один раз: оставляем удачную
+                val failed = db.messages().byStanza(peer, stanzaId)?.takeIf { body != UNDECRYPTED && body != BEFORE_DEVICE && (it.body == UNDECRYPTED || it.body == BEFORE_DEVICE) } ?: return
+                db.messages().markDeleted(failed.id)
+                onMain { messages[peer]?.removeAll { it.id == failed.id } }
+            }
             Message(
                 idGen.incrementAndGet(), body, ts, outgoing, if (outgoing && !isCall) MessageStatus.SENT else MessageStatus.READ,
                 stanzaId, replyText, replyOutgoing, file = file, encrypted = encrypted, sender = sender, replyId = replyId, isCall = isCall,
@@ -1324,50 +1455,131 @@ object Xmpp {
         onMain { showMessage(peer, m, notify) }
     }
 
+    /** История с прошлого раза прочитана до конца. Пока нет - метку [syncMark] вперёд не двигаем, иначе пропуск останется навсегда. */
+    @Volatile private var synced = false
+    private val syncLock = Mutex()
+
+    /** Сообщения старше этого - найденные пропуски: без уведомлений и счётчиков. */
+    @Volatile private var quietBefore = 0L
+
+    /** Догрузить с сервера (XEP-0313 MAM) всё, что было без нас. Не вышло - повторим сейчас и при следующих проверках связи. */
     private suspend fun syncArchive(conn: XMPPTCPConnection) {
+        if (synced || !omemoTried || !syncLock.tryLock()) return
         try {
-            val mam = MamManager.getInstanceFor(conn)
-            if (!mam.isSupported) return
-            val me = conn.user.asBareJid()
-            val started = System.currentTimeMillis()
-            val base = syncMark() ?: db.messages().lastTimestamp()
-            // первый вход: история за 90 дней (до 2000 сообщений), без уведомлений и счётчиков
-            val fresh = base == null
-            var since = if (base != null) base - 15 * 60 * 1000 else started - 90 * DAY_MS
-            repeat(20) {
-                val args = MamManager.MamQueryArgs.builder().limitResultsSince(Date(since)).setResultPageSizeTo(100).build()
-                val results = mam.queryArchive(args).mamResultExtensions
-                for (r in results) {
-                    val fwd = r.forwarded
-                    val msg = fwd.forwardedStanza as? StanzaMessage ?: continue
-                    val omemo = Omemo.hasOmemo(msg)
-                    if (msg.body == null && !omemo) {
-                        handleDisplayed(msg, conn)
-                        handleReactions(msg, conn)
-                        continue
-                    }
-                    if (msg.type == StanzaMessage.Type.groupchat || msg.type == StanzaMessage.Type.error) continue
-                    val from = msg.from?.asBareJid()
-                    val outgoing = from == me
-                    val peer = (if (outgoing) msg.to?.asBareJid() ?: me else from) ?: continue
-                    val ts = fwd.delayInformation?.stamp?.time ?: System.currentTimeMillis()
-                    handleChatMessage(peer.toString(), msg, outgoing, ts, fallbackId = r.id, notify = !fresh)
-                    if (ts > since) since = ts
-                }
-                if (results.size < 100) {
-                    setSyncMark(started)
+            for (n in 0 until 3) {
+                if (n > 0) delay(5_000L * n)
+                if (connection !== conn || !conn.isAuthenticated) return
+                try {
+                    pullArchive(conn)
+                    synced = true
                     return
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "MAM sync failed", e)
                 }
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "MAM sync failed", e)
+        } finally {
+            syncLock.unlock()
         }
+    }
+
+    /** Первый вход - история за 90 дней; дальше - с момента, когда связь точно была живой (минус запас 15 минут). */
+    private suspend fun pullArchive(conn: XMPPTCPConnection) {
+        val mam = MamManager.getInstanceFor(conn)
+        if (!mam.isSupported) return
+        val me = conn.user.asBareJid()
+        val started = System.currentTimeMillis()
+        val mark = (syncMark() ?: db.messages().lastTimestamp())?.minus(15 * 60 * 1000)
+        val fresh = mark == null
+        // до 1.2 при сбое оставались пропуски: один раз перечитываем последние 30 дней, повторы отсеются по id
+        val repair = !fresh && AppSettings.get("archiveFix") == null
+        if (mark != null && repair) quietBefore = mark
+        val since = if (mark == null) started - 90 * DAY_MS else if (repair) minOf(mark, started - 30 * DAY_MS) else mark
+        var count = 0
+        Archive.read(mam, since) { page ->
+            for (e in page) {
+                val msg = e.msg
+                if (msg.type == StanzaMessage.Type.groupchat || msg.type == StanzaMessage.Type.error) continue
+                if (msg.body == null && !Omemo.hasOmemo(msg)) {
+                    // в архиве лежат и отметки «прочитано», и реакции - применяем по порядку
+                    applyDisplayed(msg, conn, e.ts)
+                    applyReactions(msg, conn)
+                    continue
+                }
+                val from = msg.from?.asBareJid()
+                val outgoing = from == me
+                val peer = (if (outgoing) msg.to?.asBareJid() ?: me else from) ?: continue
+                handleChatMessage(peer.toString(), msg, outgoing, e.ts, fallbackId = e.id, notify = !fresh && e.ts > quietBefore)
+            }
+            count += page.size
+            // оборвётся - в следующий раз продолжим отсюда
+            if (!repair) page.lastOrNull()?.let { setSyncMark(it.ts) }
+        }
+        Log.i(TAG, "archive: $count entries" + if (repair) ", repaired" else "")
+        setSyncMark(started)
+        AppSettings.put("archiveFix", "1")
+    }
+
+    /** Архив группы, если сервер его ведёт. Обычная история при входе короткая: на многих серверах всего 20 сообщений. */
+    private fun roomArchive(muc: MultiUserChat): MamManager? =
+        runCatching { MamManager.getInstanceFor(muc).takeIf { it.isSupported } }.getOrNull()
+
+    /**
+     * Догрузить группу из её архива. Начало пропуска помним, пока не дочитаем до конца: иначе свежее сообщение,
+     * пришедшее раньше, чем закончилась догрузка, скрыло бы пропуск.
+     */
+    private suspend fun syncRoom(conn: XMPPTCPConnection, room: String, muc: MultiUserChat, mam: MamManager, since: Long, first: Boolean) {
+        // без списка участников не узнать настоящие адреса авторов, а без них не расшифровать
+        for (n in 0 until 20) if (groupAffiliates[room] == null) delay(250)
+        try {
+            Archive.read(mam, since) { page -> for (e in page) storeArchived(conn, room, muc, e, first) }
+            AppSettings.put("gap_$room", null)
+            AppSettings.put("roomFix_$room", "1")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "archive of $room failed", e)
+        }
+    }
+
+    private suspend fun storeArchived(conn: XMPPTCPConnection, room: String, muc: MultiUserChat, e: Archive.Entry, first: Boolean) {
+        val msg = e.msg
+        if (msg.type == StanzaMessage.Type.error) return
+        val omemo = Omemo.hasOmemo(msg)
+        if (msg.body == null && !omemo) {
+            applyReactions(msg, conn)
+            return
+        }
+        val nick = msg.from?.resourceOrNull?.toString() ?: return
+        val id = msg.stanzaId ?: e.id
+        val real = Regex("""<item\b[^>]*\bjid=['"]([^'"/]+)""").find(msg.toXML().toString())?.groupValues?.get(1)
+            ?: groupAffiliates[room]?.firstOrNull { it.nick == nick }?.jid
+            ?: groupMembers[room]?.firstOrNull { it.nick == nick }?.jid
+            ?: if (nick == muc.nickname?.toString()) myJid else null
+        val mine = if (real != null) real == myJid else nick == muc.nickname?.toString()
+        if (id != null && db.messages().countStanza(room, id) > 0) {
+            if (mine) db.messages().byStanza(room, id)?.let { raiseStatus(room, it.id, MessageStatus.DELIVERED) }
+            return
+        }
+        val text = if (!omemo) null else real?.let { Omemo.decrypt(it, msg) } ?: if (msg.body == null || first) return else if (e.ts < (AppSettings.get("omemoSince")?.toLongOrNull() ?: 0)) BEFORE_DEVICE else UNDECRYPTED
+        handleChatMessage(room, msg, outgoing = mine, ts = e.ts, fallbackId = e.id, decrypted = text, sender = nick, notify = false)
     }
 
     private suspend fun handleChatMessage(
         peer: String, msg: StanzaMessage, outgoing: Boolean, ts: Long, fallbackId: String?,
         decrypted: String? = null, sender: String? = null, notify: Boolean = true,
     ) {
+        // приглашение в группу - не сообщение. Живое разбирают слушатели, а пришедшее, пока нас не было, приходит из архива
+        val invite = Regex("<invite[^>]*\\bfrom=['\"]([^'\"/]+)").find(extXml(msg, "x", "http://jabber.org/protocol/muc#user"))?.groupValues?.get(1)
+        val direct = extAttr(msg, "x", CONFERENCE_NS, "jid")?.lowercase()
+        if (invite != null || direct != null) {
+            val conn = connection
+            if (fallbackId != null && notify && !outgoing && !isGroup(peer) && conn != null) io.launch { joinInvited(conn, direct ?: peer, invite ?: peer) }
+            return
+        }
+        // заблокирован: новое не берём; из архива - только переписку до блокировки с теми, кого знали
+        if (!outgoing && !isGroup(peer) && peer in Blocked && (fallbackId == null || peer !in rosterJids && chat(peer) == null)) return
         val stanzaId = msg.stanzaId ?: fallbackId
         val omemo = decrypted == null && Omemo.hasOmemo(msg)
         var encrypted = decrypted != null
@@ -1453,11 +1665,16 @@ object Xmpp {
         }
         if (!m.outgoing) typing.remove(peer)
         val i = chats.indexOfFirst { it.id == peer }
-        var base = if (i >= 0) chats[i] else Chat(peer, Contact(peer, if (peer == myJid) SAVED_NAME else peer.substringBefore('@')), "")
-        if (!m.outgoing && base.archived && !base.muted) base = base.copy(archived = false)
+        var base = if (i >= 0) chats[i] else Chat(peer, Contact(peer, if (peer == myJid) SAVED_NAME else peer.substringBefore('@')), "").let {
+            val own = peer == myJid || peer in rosterJids
+            it.copy(isContact = own, request = !own && !m.outgoing && '@' in peer && !isGroup(peer))
+        }
+        // ответили с другого устройства - значит, приняли
+        if (base.request && m.outgoing) base = base.copy(request = false)
+        if (!m.outgoing && base.archived && !base.muted && m.timestamp > quietBefore) base = base.copy(archived = false)
         val onScreen = windowActive && openChat == peer
         val countUnread = !m.outgoing && !onScreen && notify
-        var updated = base.copy(unread = if (m.outgoing) 0 else if (countUnread) base.unread + 1 else base.unread)
+        var updated = base.copy(unread = if (m.outgoing && m.timestamp >= base.sortKey) 0 else if (countUnread) base.unread + 1 else base.unread)
         if (m.timestamp >= base.sortKey) {
             updated = updated.copy(
                 lastMessage = chatPreview(m, base.isGroup, base.contact.name),
@@ -1470,6 +1687,10 @@ object Xmpp {
         insertSorted(updated)
         saveChat(updated)
         if (!m.outgoing && onScreen) io.launch { sendDisplayed(peer) }
+        if (updated.request) {
+            if (i < 0 && countUnread) notifyRequest(updated)
+            return
+        }
         // упоминание по имени слышно и в группе без звука
         val mention = updated.isGroup && !m.outgoing && mentionsMe(peer, m.text)
         if (countUnread && (!updated.muted || mention) && AppSettings.notifications) {
@@ -1642,20 +1863,14 @@ object Xmpp {
 
     private val uploading: MutableSet<Long> = ConcurrentHashMap.newKeySet()
 
-    private suspend fun uploadAndSend(conn: XMPPTCPConnection, m: MessageEntity) {
+    private suspend fun uploadAndSend(conn: XMPPTCPConnection, m: MessageEntity, quiet: Boolean = false) {
         if (!conn.isAuthenticated || !uploading.add(m.id)) return
         val sid = m.stanzaId ?: return
         try {
-            m.fileUrl?.let { return transmit(conn, m.chatJid, m.id, sid, it, isFile = true) }
+            m.fileUrl?.let { return transmit(conn, m.chatJid, m.id, sid, it, isFile = true, quiet = quiet) }
             val local = m.localPath?.let(::File)?.takeIf { it.exists() } ?: return
             // шифровать ли - решаем до загрузки: открытый файл не должен попасть на сервер из зашифрованного чата
-            val crypto = cryptoFor(conn, m.chatJid)
-            if (crypto == Crypto.WAIT) return
-            if (crypto == Crypto.REFUSE) {
-                if (!isGroup(m.chatJid)) ensureSubscribed(conn, m.chatJid)
-                showToast(t("Файл ждёт: шифрование сейчас недоступно"))
-                return
-            }
+            val encrypt = encryptNow(conn, m.chatJid, quiet) ?: return
             val mgr = HttpFileUploadManager.getInstanceFor(conn)
             if (!mgr.isUploadServiceDiscovered && !mgr.discoverUploadService()) {
                 showToast(t("Ваш сервер не поддерживает отправку файлов"))
@@ -1667,7 +1882,7 @@ object Xmpp {
             }
             onMain { progress[m.id] = 0f }
             var fragment: String? = null
-            val source = if (crypto == Crypto.ENCRYPT) {
+            val source = if (encrypt) {
                 File(File(AppDirs.file("tmp"), m.id.toString()), local.name).also { fragment = Omemo.encryptFile(local, it) }
             } else local
             val url = try {
@@ -1679,7 +1894,7 @@ object Xmpp {
             val link = fragment?.let { Omemo.toAesgcm(url, it) } ?: url
             db.messages().setFileUrl(m.id, link)
             onMain { updateInList(m.chatJid, m.id) { it.copy(file = it.file?.copy(url = link)) } }
-            transmit(conn, m.chatJid, m.id, sid, link, isFile = true)
+            transmit(conn, m.chatJid, m.id, sid, link, isFile = true, quiet = quiet)
         } catch (e: Exception) {
             Log.w(TAG, "upload failed", e)
             showToast(t("Файл не загрузился, повторю после переподключения"))
@@ -1856,6 +2071,100 @@ object Xmpp {
     private fun defaultNick() = myName.ifBlank { myJid.substringBefore('@') }.ifBlank { "user" }
     private fun typeFor(chatId: String) = if (isGroup(chatId)) StanzaMessage.Type.groupchat else StanzaMessage.Type.chat
 
+    // ================================================ незнакомые, контакты, блокировка
+
+    /** Кто в списке контактов на сервере. Обновляется сразу, до перерисовки экранов. */
+    @Volatile private var rosterJids: Set<String> = emptySet()
+
+    /** Просится в контакты. null - решит человек, ответим серверу позже. */
+    private fun onSubscribe(from: String): SubscribeListener.SubscribeAnswer? {
+        if (from in Blocked) return SubscribeListener.SubscribeAnswer.Deny
+        // мы сами его добавили или уже переписываемся
+        if (from in rosterJids || chat(from)?.let { !it.request && it.isContact } == true) return SubscribeListener.SubscribeAnswer.ApproveAndAlsoRequestIfRequired
+        onMain { if (chat(from) == null) addRequest(Chat(from, Contact(from, from.substringBefore('@')), "", sortKey = System.currentTimeMillis(), request = true, isContact = false)) }
+        return null
+    }
+
+    /** О запросе говорим один раз и без текста: его пишет незнакомый. */
+    private fun notifyRequest(c: Chat) {
+        if (AppSettings.notifications) onNotify?.invoke(t(if (c.isGroup) "Приглашение в группу" else "Запрос на переписку"), if (Lock.on) "" else c.id, c.id)
+    }
+
+    private fun addRequest(c: Chat) {
+        val pos = chats.indexOfFirst { chatOrder.compare(c, it) <= 0 }
+        if (pos < 0) chats.add(c) else chats.add(pos, c)
+        saveChat(c)
+        notifyRequest(c)
+    }
+
+    /** Принять запрос: дальше обычный чат. */
+    fun acceptRequest(jid: String) {
+        val i = chats.indexOfFirst { it.id == jid }
+        if (i < 0 || !chats[i].request) return
+        val group = chats[i].isGroup
+        chats[i] = chats[i].copy(request = false, isContact = !group)
+        saveChat(chats[i])
+        val conn = connection ?: return
+        io.launch {
+            if (group) return@launch joinInvited(conn, jid, null, accepted = true)
+            addToRoster(conn, jid)
+            sendDisplayed(jid)
+        }
+    }
+
+    /** Разрешить видеть нас и попросить то же в ответ. */
+    private fun addToRoster(conn: XMPPTCPConnection, jid: String) {
+        runCatching {
+            val bare = JidCreate.bareFrom(jid)
+            conn.sendStanza(StanzaBuilder.buildPresence().ofType(Presence.Type.subscribed).to(bare).build())
+            val roster = Roster.getInstanceFor(conn)
+            if (roster.getEntry(bare)?.canSeeHisPresence() != true) roster.createItemAndRequestSubscription(bare, chat(jid)?.contact?.name, null)
+        }.onFailure { Log.w(TAG, "add contact failed", it) }
+    }
+
+    /** Отклонить запрос. Человек об этом не узнает: просто не увидит нас в сети. */
+    fun declineRequest(jid: String) {
+        val group = chat(jid)?.isGroup == true
+        chats.removeAll { it.id == jid }
+        messages.remove(jid)
+        io.launch {
+            db.messages().clearChat(jid)
+            chatWrites.withLock { db.chats().delete(jid) }
+        }
+        val conn = connection ?: return
+        if (!group) io.launch {
+            runCatching { conn.sendStanza(StanzaBuilder.buildPresence().ofType(Presence.Type.unsubscribed).to(JidCreate.bareFrom(jid)).build()) }
+        }
+    }
+
+    fun setBlocked(jid: String, on: Boolean) {
+        val conn = connection
+        if (on && chat(jid)?.request == true) declineRequest(jid)
+        io.launch { Blocked.set(conn, jid, on) }
+    }
+
+    /** Добавить в контакты того, с кем уже переписываемся. */
+    fun addContact(jid: String) {
+        val conn = connection ?: return showToast(t("Нет подключения к серверу"))
+        io.launch { addToRoster(conn, jid) }
+    }
+
+    /** Убрать из контактов, а переписку оставить. Вместе с перепиской - [deleteChat]. */
+    fun removeContact(jid: String) {
+        val i = chats.indexOfFirst { it.id == jid }
+        if (i >= 0) {
+            chats[i] = chats[i].copy(isContact = false, contact = chats[i].contact.copy(online = false))
+            saveChat(chats[i])
+        }
+        val conn = connection ?: return
+        io.launch {
+            runCatching {
+                val roster = Roster.getInstanceFor(conn)
+                roster.getEntry(JidCreate.bareFrom(jid))?.let { roster.removeEntry(it) }
+            }.onFailure { Log.w(TAG, "remove contact failed", it) }
+        }
+    }
+
     private fun setupGroups(conn: XMPPTCPConnection) {
         val mgr = MultiUserChatManager.getInstanceFor(conn)
         mgr.addInvitationListener { _, muc, inviter, _, _, _, _ ->
@@ -1863,8 +2172,10 @@ object Xmpp {
         }
         conn.addAsyncStanzaListener(
             { stanza ->
-                extAttr(stanza, "x", CONFERENCE_NS, "jid")?.let { room ->
-                    io.launch { joinInvited(conn, room.lowercase(), stanza.from?.asBareJid()?.toString()) }
+                val from = stanza.from?.asBareJid()?.toString()
+                // «от самой группы» - копия обычного приглашения, его разобрали выше
+                extAttr(stanza, "x", CONFERENCE_NS, "jid")?.lowercase()?.takeIf { it != from }?.let { room ->
+                    io.launch { joinInvited(conn, room, from) }
                 }
             },
             StanzaExtensionFilter("x", CONFERENCE_NS),
@@ -1922,8 +2233,8 @@ object Xmpp {
             if (i >= 0) {
                 val cur = chats[i]
                 val newName = name?.takeIf { it.isNotBlank() } ?: cur.contact.name
-                if (!cur.isGroup || cur.contact.name != newName) {
-                    chats[i] = cur.copy(isGroup = true, contact = cur.contact.copy(name = newName))
+                if (!cur.isGroup || cur.request || cur.contact.name != newName) {
+                    chats[i] = cur.copy(isGroup = true, request = false, contact = cur.contact.copy(name = newName))
                     saveChat(chats[i])
                 }
             } else {
@@ -1979,17 +2290,28 @@ object Xmpp {
         listenGroup(room, muc)
         if (staleRooms.remove(room) && muc.isJoined) forgetJoined(muc)
         if (muc.isJoined) return true
-        val since = listOfNotNull(db.messages().lastIncoming(room)?.timestamp, syncMark()).minOrNull()?.minus(15 * 60 * 1000)
+        // с последнего входящего (минус запас) или с начала пропуска, который в прошлый раз не дочитали
+        val last = db.messages().lastIncoming(room)?.timestamp ?: db.messages().lastForChat(room)?.timestamp
+        var since = AppSettings.get("gap_$room")?.toLongOrNull() ?: listOfNotNull(last, syncMark().takeIf { last != null }).minOrNull()?.minus(15 * 60 * 1000)
+        val mam = roomArchive(muc)
+        // группу могли создать на другом нашем устройстве: при первом входе тоже читаем архив, но без нерасшифрованного
+        val first = since == null
+        if (mam != null) {
+            if (since == null) since = System.currentTimeMillis() - 30 * DAY_MS
+            if (AppSettings.get("roomFix_$room") == null) since = minOf(since, System.currentTimeMillis() - 30 * DAY_MS)
+            AppSettings.put("gap_$room", since.toString())
+        }
         var nick = myNick(room)
         repeat(3) {
             try {
                 val b = muc.getEnterConfigurationBuilder(Resourcepart.from(nick))
-                if (since != null && db.messages().lastForChat(room) != null) b.requestHistorySince(Date(since)) else b.requestMaxStanzasHistory(50)
+                if (mam != null) b.requestNoHistory() else if (since != null) b.requestHistorySince(Date(since)) else b.requestMaxStanzasHistory(50)
                 muc.join(b.build())
                 groupNicks[room] = nick
                 publishMembers(room, muc)
                 loadAffiliates(room, muc)
                 io.launch { loadGroupAvatar(conn, room) }
+                if (mam != null && since != null) io.launch { syncRoom(conn, room, muc, mam, since, first) }
                 return true
             } catch (e: Exception) {
                 if (e is XMPPException.XMPPErrorException && e.stanzaError?.condition == StanzaError.Condition.conflict) {
@@ -2213,12 +2535,15 @@ object Xmpp {
 
     /** Удалить чат с перепиской; группу при этом покидаем. На телефоне и сервере история остаётся. */
     fun deleteChat(id: String) {
+        if (chat(id)?.request == true) return declineRequest(id)
         val group = isGroup(id)
         if (openChat == id) openChat = null
         chats.removeAll { it.id == id }
         messages.remove(id)
         groupMembers.remove(id)
         groupIds.remove(id)
+        waitingKeys.remove(id)
+        AppSettings.setPlainOk(id, false)
         val conn = connection
         io.launch {
             db.messages().clearChat(id)
@@ -2388,10 +2713,24 @@ object Xmpp {
         }
     }
 
-    private suspend fun joinInvited(conn: XMPPTCPConnection, room: String, inviter: String?) {
+    private suspend fun joinInvited(conn: XMPPTCPConnection, room: String, inviter: String?, accepted: Boolean = false) {
         if (isGroup(room) && groupJoined(conn, room)) return
-        // сами заходим только по приглашению от своих - защита от спама
-        if (inviter == null || (inviter != myJid && chat(inviter) == null)) return
+        if (inviter != null && inviter in Blocked) return
+        // к своим заходим сразу, а приглашение от незнакомого ждёт решения
+        if (!accepted && inviter != myJid && inviter?.let { chat(it) }?.request != false) {
+            // приглашение могло прийти раньше чёрного списка
+            repeat(40) { if (!Blocked.synced) delay(250) }
+            if (chat(room) != null || inviter != null && inviter in Blocked) return
+            val who = inviter?.takeIf { it != room }
+            val text = if (who != null) com.yarthorn.messenger.ui.i18n.t("Вас приглашает %s", who) else com.yarthorn.messenger.ui.i18n.t("Приглашение в группу")
+            // одно приглашение приходит в двух видах сразу
+            storeLock.withLock {
+                if (db.messages().forChat(room).isNotEmpty()) return
+                db.messages().upsert(Message(idGen.incrementAndGet(), text, System.currentTimeMillis(), outgoing = false).toEntity(room))
+            }
+            onMain { if (chat(room) == null) addRequest(Chat(room, Contact(room, room.substringBefore('@')), text, sortKey = System.currentTimeMillis(), isGroup = true, request = true, isContact = false)) }
+            return
+        }
         val name = runCatching { MultiUserChatManager.getInstanceFor(conn).getRoomInfo(JidCreate.entityBareFrom(room)).name }
             .getOrNull()?.takeIf { it.isNotBlank() }
         ensureGroupChat(room, name)
@@ -2446,10 +2785,26 @@ object Xmpp {
         return f.absolutePath
     }
 
+    /** Вступили в группу на другом своём устройстве - появляется и здесь. */
+    private suspend fun joinFromBookmarks(conn: XMPPTCPConnection) {
+        delay(2_000)
+        if (connection !== conn || !conn.isAuthenticated) return
+        for (b in runCatching { fetchBookmarks(conn) }.getOrDefault(emptyList())) {
+            if (!b.autojoin || isGroup(b.jid)) continue
+            b.nick?.takeIf { it.isNotBlank() }?.let { groupNicks.putIfAbsent(b.jid, it) }
+            ensureGroupChat(b.jid, b.name)
+            joinRoom(conn, b.jid)
+        }
+    }
+
     private fun handlePepEvent(stanza: Stanza, conn: XMPPTCPConnection) {
         val xml = stanza.toXML().toString()
-        if (!xml.contains(AVATAR_META_NS)) return
         val from = stanza.from?.asBareJid()?.toString() ?: conn.user.asBareJid().toString()
+        if (from == myJid && Regex("""<items[^>]*node=['"]urn:xmpp:bookmarks:1['"]""").containsMatchIn(xml) && xml.contains("autojoin")) {
+            io.launch { joinFromBookmarks(conn) }
+            return
+        }
+        if (!xml.contains(AVATAR_META_NS)) return
         val items = Regex("""<items[^>]*node=['"]urn:xmpp:avatar:metadata['"][^>]*>(.*?)</items>""", RegexOption.DOT_MATCHES_ALL)
             .find(xml)?.groupValues?.get(1) ?: return
         val info = Regex("""<info\b[^>]*>""").find(items)?.value
@@ -2529,8 +2884,8 @@ object Xmpp {
                 val alive = conn.isAuthenticated &&
                     runCatching { PingManager.getInstanceFor(conn).pingMyServer(false, 15_000) }.getOrDefault(false)
                 if (alive) {
-                    // метку двигаем, только когда история уже хоть раз догружена, иначе её начало потеряется
-                    if (syncMark() != null) setSyncMark(started)
+                    // пока история не догружена, метка стоит, а догрузку пробуем снова
+                    if (synced) setSyncMark(started) else io.launch { syncArchive(conn) }
                     onMain { if (connection === conn && !stopped) state = ConnState.ONLINE }
                     return@launch
                 }
@@ -2604,7 +2959,7 @@ object Xmpp {
     private suspend fun loadChatsFromDb(): List<Chat> {
         val saved = db.chats().all().associateBy { it.jid }
         val last = db.messages().lastPerChat().associateBy { it.chatJid }
-        saved.values.filter { it.isGroup }.forEach { e ->
+        saved.values.filter { it.isGroup && !it.request }.forEach { e ->
             groupIds.add(e.jid)
             e.nick?.let { groupNicks[e.jid] = it }
         }
@@ -2622,6 +2977,8 @@ object Xmpp {
                 lastOutgoing = m?.outgoing ?: false,
                 lastRead = m?.status == MessageStatus.READ,
                 sortKey = m?.timestamp ?: 0,
+                request = s?.request ?: false,
+                isContact = s?.isContact ?: false,
                 omemo = s?.omemo ?: true,
                 pinned = s?.pinned ?: false,
                 muted = s?.muted ?: false,
@@ -2646,7 +3003,7 @@ object Xmpp {
                         avatarHash = now.contact.avatar?.let { File(it).nameWithoutExtension },
                         omemo = now.omemo, pinned = now.pinned, muted = now.muted, archived = now.archived,
                         draft = now.draft.ifEmpty { null }, isGroup = now.isGroup,
-                        nick = if (now.isGroup) groupNicks[now.id] else null,
+                        nick = if (now.isGroup) groupNicks[now.id] else null, request = now.request, isContact = now.isContact,
                     ),
                 )
             }
@@ -2662,13 +3019,13 @@ object Xmpp {
     private fun Message.toEntity(chatJid: String) = MessageEntity(
         id, chatJid, text, timestamp, outgoing, status.ordinal, stanzaId, replyText, replyOutgoing, edited, pinned = pinned,
         fileUrl = file?.url, fileName = file?.name, fileSize = file?.size, fileMime = file?.mime, localPath = file?.localPath,
-        duration = file?.duration, encrypted = encrypted, isCall = isCall, reactions = encodeReactions(reactions), sender = sender, replyId = replyId, missed = missed,
+        duration = file?.duration, encrypted = encrypted, isCall = isCall, reactions = encodeReactions(reactions), sender = sender, replyId = replyId, missed = missed, readAt = readAt,
     )
 
     private fun MessageEntity.toModel() = Message(
         id, body, timestamp, outgoing, MessageStatus.entries[status], stanzaId, replyText, replyOutgoing, edited, pinned,
         file = fileName?.let { Attachment(fileUrl, it, fileSize ?: 0, fileMime ?: "application/octet-stream", localPath, duration ?: 0) },
-        encrypted = encrypted, isCall = isCall, reactions = decodeReactions(reactions), sender = sender, replyId = replyId, missed = missed,
+        encrypted = encrypted, isCall = isCall, reactions = decodeReactions(reactions), sender = sender, replyId = replyId, missed = missed, readAt = readAt,
     )
 
     private fun splitQuote(body: String): Pair<String?, String> {
