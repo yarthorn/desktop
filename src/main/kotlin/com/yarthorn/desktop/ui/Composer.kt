@@ -151,11 +151,11 @@ fun Composer(ui: Ui, chat: Chat, lastOwn: () -> Message?) {
         val out = if (on) s.removeSurrounding(mark) else mark + s + mark
         text = TextFieldValue(text.text.replaceRange(a, b, out), TextRange(a, a + out.length))
     }
-    fun submit() {
+    fun submit(silent: Boolean = false) {
         val t = text.text.trim()
         if (t.isEmpty()) return
         val now = ui.mode
-        if (now.edit != null) Xmpp.editMessage(chat.id, now.edit, t) else Xmpp.send(chat.id, t, now.reply)
+        if (now.edit != null) Xmpp.editMessage(chat.id, now.edit, t) else Xmpp.send(chat.id, t, now.reply, silent)
         text = TextFieldValue("")
         Xmpp.saveDraft(chat.id, "")
         panel = false
@@ -173,6 +173,7 @@ fun Composer(ui: Ui, chat: Chat, lastOwn: () -> Message?) {
         return when {
             enter && e.isShiftPressed -> { insert("\n"); true }
             (enter || e.key == Key.Tab) && hints.isNotEmpty() -> { mention(hints.first()); true }
+            enter && e.isCtrlPressed -> { submit(silent = true); true }
             enter -> { submit(); true }
             e.isCtrlPressed && e.isShiftPressed && e.key == Key.X -> { wrap("~"); true }
             e.isCtrlPressed && e.isShiftPressed && e.key == Key.M -> { wrap("`"); true }
@@ -257,7 +258,10 @@ fun Composer(ui: Ui, chat: Chat, lastOwn: () -> Message?) {
                     IconBtn(Ico.CLIP, t("Прикрепить файл"), Modifier.padding(vertical = 3.dp)) { chooseFiles(t("Отправить файлы"), many = true).takeIf { it.isNotEmpty() }?.let { ui.attach = it } }
                 }
                 if (text.text.isBlank() && mode.edit == null) RoundBtn(Ico.MIC, t("Записать голосовое")) { Recorder.start { f, ms -> Xmpp.sendVoice(chat.id, f, ms) } }
-                else RoundBtn(if (mode.edit != null) Ico.CHECK else Ico.SEND, t("Отправить"), fill = c.button, tint = Color.White) { submit() }
+                // правый клик по «Отправить» - без звука
+                else Box(Modifier.onSecondaryClick { if (mode.edit == null) ui.popup = Ui.Popup.OnSend(it) { submit(silent = true) } }) {
+                    RoundBtn(if (mode.edit != null) Ico.CHECK else Ico.SEND, t("Отправить"), fill = c.button, tint = Color.White) { submit() }
+                }
             }
         }
     }

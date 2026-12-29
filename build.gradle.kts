@@ -7,7 +7,7 @@ plugins {
     id("com.google.devtools.ksp") version "2.0.21-1.0.28"
 }
 
-version = "1.2.0"
+version = "1.2.1"
 
 // системные части WebRTC и ffmpeg - только для той системы, где собираем
 val natives = when {
@@ -71,7 +71,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Msi, TargetFormat.Exe)
             packageName = "Yarthorn"
-            packageVersion = "1.2.0"
+            packageVersion = "1.2.1"
             description = "Yarthorn"
             // jdk.naming.dns - поиск сервера по домену (SRV): без него установленная программа не подключится
             modules("java.naming", "jdk.naming.dns", "java.management", "java.security.sasl", "java.sql", "jdk.crypto.ec", "jdk.unsupported")

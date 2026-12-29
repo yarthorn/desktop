@@ -69,6 +69,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yarthorn.messenger.data.Chat
 import com.yarthorn.messenger.data.Message
+import com.yarthorn.messenger.data.isPinNote
+import com.yarthorn.messenger.data.pinNoteText
+import com.yarthorn.messenger.data.findReplied
 import com.yarthorn.messenger.data.Omemo
 import com.yarthorn.messenger.data.formatDay
 import com.yarthorn.messenger.data.formatLastSeen
@@ -156,7 +159,7 @@ fun ChatPane(ui: Ui, chat: Chat, onBack: (() -> Unit)?, modifier: Modifier = Mod
             key(chat.id) { MessageList(ui, chat, messages, Modifier.weight(1f)) }
             if (chat.request) RequestBar(ui, chat)
             else if (!chat.isGroup && chat.id in com.yarthorn.messenger.data.Blocked) BlockedBar(chat.id)
-            else key(chat.id) { Composer(ui, chat) { messages.lastOrNull { it.outgoing && it.file == null && !it.isCall } } }
+            else key(chat.id) { Composer(ui, chat) { messages.lastOrNull { it.outgoing && it.file == null && !it.isCall && !it.isPinNote } } }
         }
         if (dragging) Box(Modifier.fillMaxSize().background(c.surface.copy(alpha = 0.92f)), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -261,6 +264,15 @@ private fun PinnedBar(ui: Ui, chat: Chat, messages: List<Message>) {
     }
 }
 
+/** «Марина: закреплено «…»»: нажатие - к сообщению. */
+@Composable
+private fun PinNote(m: Message, who: String, onClick: () -> Unit) = Box(Modifier.fillMaxWidth().padding(vertical = 8.dp, horizontal = 24.dp), contentAlignment = Alignment.Center) {
+    Text(
+        pinNoteText(m, who), color = Tg.colors.sub, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onClick).padding(horizontal = 8.dp, vertical = 2.dp),
+    )
+}
+
 @Composable
 private fun MessageList(ui: Ui, chat: Chat, messages: List<Message>, modifier: Modifier) {
     val c = Tg.colors
@@ -277,13 +289,14 @@ private fun MessageList(ui: Ui, chat: Chat, messages: List<Message>, modifier: M
                 val older = rows.getOrNull(i + 1)
                 val newer = rows.getOrNull(i - 1)
                 val newDay = older == null || !sameDay(older.timestamp, m.timestamp)
-                val joined = !newDay && older != null && older.outgoing == m.outgoing && older.sender == m.sender
-                val tail = newer == null || newer.outgoing != m.outgoing || newer.sender != m.sender || !sameDay(newer.timestamp, m.timestamp)
+                val joined = !newDay && older != null && !older.isPinNote && older.outgoing == m.outgoing && older.sender == m.sender
+                val tail = newer == null || newer.isPinNote || newer.outgoing != m.outgoing || newer.sender != m.sender || !sameDay(newer.timestamp, m.timestamp)
                 Column {
                     if (newDay) Box(Modifier.fillMaxWidth().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
                         Text(formatDay(m.timestamp), color = c.sub, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                     }
-                    Bubble(ui, chat, m, joined, tail, highlight == m.id, nicks)
+                    if (m.isPinNote) PinNote(m, m.sender ?: titleOf(chat)) { findReplied(messages, m)?.let { ui.jumpTo(it.id) } ?: Xmpp.showToast(t("Исходное сообщение не найдено")) }
+                    else Bubble(ui, chat, m, joined, tail, highlight == m.id, nicks)
                 }
             }
         }

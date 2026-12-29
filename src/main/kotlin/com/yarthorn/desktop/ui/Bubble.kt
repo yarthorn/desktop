@@ -101,6 +101,7 @@ private fun Meta(m: Message, color: Color, plate: Boolean, modifier: Modifier) =
     verticalAlignment = Alignment.CenterVertically,
 ) {
     val tint = if (plate) Color.White else color
+    if (m.silent) Icon(Ico.BELL, 12.dp, tint, Modifier.padding(end = 3.dp), slash = true)
     if (m.pinned) Icon(Ico.PIN, 12.dp, tint, Modifier.padding(end = 3.dp))
     if (m.edited) Text(t("изменено") + " ", color = tint, fontSize = 12.sp)
     if (m.encrypted) Icon(Ico.LOCK, 12.dp, tint, Modifier.padding(end = 3.dp))

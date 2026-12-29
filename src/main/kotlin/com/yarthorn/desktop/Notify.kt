@@ -76,11 +76,11 @@ object Notifier {
     private var lastSound = 0L
 
     /** Под блокировкой не говорим, кто и что написал: одна общая карточка без ответа. */
-    fun show(title: String, text: String, chatId: String) {
+    fun show(title: String, text: String, chatId: String, silent: Boolean = false) {
         if (busyScreen()) return
         val now = System.currentTimeMillis()
         // пачка сообщений подряд - один звук
-        if (AppSettings.sounds && now - lastSound > 1_500) { lastSound = now; Sounds.message(AppSettings.chatSound(chatId) ?: AppSettings.sound) }
+        if (!silent && AppSettings.sounds && now - lastSound > 1_500) { lastSound = now; Sounds.message(AppSettings.chatSound(chatId) ?: AppSettings.sound) }
         window?.let { w -> runCatching { if (Taskbar.isTaskbarSupported() && Taskbar.getTaskbar().isSupported(Taskbar.Feature.USER_ATTENTION_WINDOW)) Taskbar.getTaskbar().requestWindowUserAttention(w) } }
         if (Lock.on) { card("Yarthorn", t("Новое сообщение"), ""); return }
         card(title, stripStyling(text), chatId)

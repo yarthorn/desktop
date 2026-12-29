@@ -75,7 +75,7 @@ import java.awt.event.WindowEvent
 import java.awt.event.WindowFocusListener
 import javax.swing.JOptionPane
 
-const val VERSION = "1.2.0"
+const val VERSION = "1.2.1"
 
 fun main(args: Array<String>) {
     loadSystemCpp()
@@ -234,6 +234,7 @@ class Ui {
         class OnMessage(val m: Message, at: Offset, val selected: String = "") : Popup(at)
         class OnChat(val chat: Chat, at: Offset) : Popup(at)
         class OnNew(at: Offset) : Popup(at)
+        class OnSend(at: Offset, val silent: () -> Unit) : Popup(at)
     }
 
     fun open(id: String?) {
@@ -407,6 +408,7 @@ private fun PopupMenu(ui: Ui, p: Ui.Popup, w: Dp, h: Dp) {
     val rows = when (p) {
         is Ui.Popup.OnChat -> 5
         is Ui.Popup.OnNew -> 3
+        is Ui.Popup.OnSend -> 1
         is Ui.Popup.OnMessage -> 10
     }
     var allReactions by remember(p) { mutableStateOf(false) }
@@ -434,6 +436,9 @@ private fun PopupMenu(ui: Ui, p: Ui.Popup, w: Dp, h: Dp) {
                     MenuRow(Ico.ARCHIVE, if (ch.archived) t("Вернуть из архива") else t("В архив"), onClick = close { Xmpp.setChatArchived(ch.id, !ch.archived) })
                     MenuRow(Ico.SAVE, t("Экспорт истории…"), onClick = close { ui.export = ch })
                     MenuRow(Ico.TRASH, if (ch.isGroup) t("Покинуть группу") else t("Удалить чат"), color = red, onClick = close { ui.askDelete(ch) })
+                }
+                is Ui.Popup.OnSend -> Column(Modifier.padding(vertical = 6.dp)) {
+                    MenuRow(Ico.MUTE, t("Без звука"), onClick = close { p.silent() }) { Text("Ctrl+Enter", color = c.sub, fontSize = 13.sp) }
                 }
                 is Ui.Popup.OnNew -> Column(Modifier.padding(vertical = 6.dp)) {
                     MenuRow(Ico.CHATS, t("Новый чат"), onClick = close { ui.newChat = true })

@@ -94,6 +94,8 @@ data class Message(
     val missed: String? = null,
     /** Когда собеседник прочитал наше сообщение; null - ещё нет или время неизвестно. */
     val readAt: Long? = null,
+    /** Отправлено без звука. */
+    val silent: Boolean = false,
 ) {
     /** Строка для меню своего сообщения: когда прочитано или что с ним сейчас. */
     val statusNote: String?

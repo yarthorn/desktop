@@ -17,6 +17,14 @@ import com.yarthorn.messenger.calls.RawJingleIq
 import com.yarthorn.messenger.calls.RawJingleProvider
 import com.yarthorn.messenger.data.Archive
 import com.yarthorn.messenger.data.Blocked
+import com.yarthorn.messenger.data.PIN
+import com.yarthorn.messenger.data.SILENT_NS
+import com.yarthorn.messenger.data.UNPIN
+import com.yarthorn.messenger.data.canPin
+import com.yarthorn.messenger.data.isPinCommand
+import com.yarthorn.messenger.data.isPinNote
+import com.yarthorn.messenger.data.notAllowedPin
+import com.yarthorn.messenger.data.pinNoteText
 import com.yarthorn.messenger.data.KeyWatch
 import com.yarthorn.messenger.data.AppSettings
 import com.yarthorn.messenger.data.Attachment
@@ -209,7 +217,7 @@ object Xmpp {
         }
 
     /** Показать уведомление. Задаёт окно. */
-    @Volatile var onNotify: ((title: String, text: String, chatId: String) -> Unit)? = null
+    @Volatile var onNotify: ((title: String, text: String, chatId: String, silent: Boolean) -> Unit)? = null
 
     /** Имя, под которым вас видят в группах и контактах. */
     var myName by mutableStateOf(AppSettings.get("myName").orEmpty())
@@ -902,7 +910,13 @@ object Xmpp {
 
     // =========================================================== отправка
 
-    fun send(chatId: String, text: String, replyTo: Message? = null) {
+    fun send(chatId: String, text: String, replyTo: Message? = null, silent: Boolean = false) {
+        // набрали «!pin» в ответ на сообщение
+        if (replyTo != null && isPinCommand(text)) return pinMessage(chatId, replyTo, text.trim().lowercase() == PIN)
+        post(chatId, text, replyTo, silent)
+    }
+
+    private fun post(chatId: String, text: String, replyTo: Message?, silent: Boolean) {
         val m = Message(
             id = idGen.incrementAndGet(),
             text = text,
@@ -913,6 +927,7 @@ object Xmpp {
             replyText = replyTo?.preview,
             replyOutgoing = replyTo?.outgoing,
             replyId = replyTo?.stanzaId,
+            silent = silent,
         )
         lastComposingSent.remove(chatId)
         showMessage(chatId, m, notify = false)
@@ -1105,6 +1120,7 @@ object Xmpp {
                 .addExtension(StandardExtensionElement.builder("markable", MARKERS_NS).build())
                 .addExtension(StandardExtensionElement.builder("active", CHATSTATES_NS).build())
             if (!encrypt) builder.setBody(body)
+            if (db.messages().silentOf(localId) == true) builder.addExtension(StandardExtensionElement.builder("silent", SILENT_NS).build())
             // ссылка на файл открыто - только в незашифрованном чате: по ней клиенты показывают картинку
             if (isFile && !encrypt) builder.addExtension(StandardExtensionElement.builder("x", OOB_NS).addElement("url", text).build())
             val replyId = replyTo?.stanzaId
@@ -1167,7 +1183,7 @@ object Xmpp {
     }
 
     fun editMessage(chatId: String, m: Message, newText: String) {
-        if (!m.outgoing || newText == m.text || newText.isBlank()) return
+        if (!m.outgoing || newText == m.text || newText.isBlank() || isPinCommand(newText)) return
         updateInList(chatId, m.id) { it.copy(text = newText, edited = true) }
         io.launch {
             db.messages().updateBody(m.id, newText)
@@ -1438,7 +1454,7 @@ object Xmpp {
     private suspend fun store(
         peer: String, body: String, ts: Long, outgoing: Boolean, stanzaId: String?,
         replyText: String? = null, replyOutgoing: Boolean? = null, file: Attachment? = null,
-        encrypted: Boolean = false, notify: Boolean = true, sender: String? = null, replyId: String? = null, isCall: Boolean = false,
+        encrypted: Boolean = false, notify: Boolean = true, sender: String? = null, replyId: String? = null, isCall: Boolean = false, silent: Boolean = false,
     ) {
         val m = storeLock.withLock {
             if (stanzaId != null && db.messages().countStanza(peer, stanzaId) > 0) {
@@ -1449,7 +1465,7 @@ object Xmpp {
             }
             Message(
                 idGen.incrementAndGet(), body, ts, outgoing, if (outgoing && !isCall) MessageStatus.SENT else MessageStatus.READ,
-                stanzaId, replyText, replyOutgoing, file = file, encrypted = encrypted, sender = sender, replyId = replyId, isCall = isCall,
+                stanzaId, replyText, replyOutgoing, file = file, encrypted = encrypted, sender = sender, replyId = replyId, isCall = isCall, silent = silent,
             ).also { db.messages().upsert(it.toEntity(peer)) }
         }
         onMain { showMessage(peer, m, notify) }
@@ -1628,11 +1644,18 @@ object Xmpp {
             }
         }
         val rt = replyText
+        val silent = msg.hasExtension("silent", SILENT_NS)
+        var said = if (quote != null) rest else body
+        if (replyId != null && isPinCommand(said)) {
+            if (isGroup(peer) && !outgoing && !pinAllowed(peer, sender, msg)) said = notAllowedPin(said)
+            else said = said.trim().lowercase()
+        }
         if (rt != null && replyOutgoing == null) replyOutgoing = db.messages().findByBody(peer, rt)?.outgoing ?: false
         store(
-            peer, if (quote != null) rest else body, ts, outgoing, stanzaId,
-            replyText = rt, replyOutgoing = replyOutgoing, encrypted = encrypted, notify = notify, sender = sender, replyId = replyId,
+            peer, said, ts, outgoing, stanzaId,
+            replyText = rt, replyOutgoing = replyOutgoing, encrypted = encrypted, notify = notify, sender = sender, replyId = replyId, silent = silent,
         )
+        if (replyId != null && (said == PIN || said == UNPIN)) applyPin(peer, replyId)
     }
 
     private suspend fun applyEdit(peer: String, originalId: String, outgoing: Boolean, newBody: String, sender: String?): Boolean {
@@ -1640,6 +1663,7 @@ object Xmpp {
         if (m.outgoing != outgoing) return false // чужое править нельзя
         if (!outgoing && sender != null && m.sender != sender) return false
         val text = if (m.replyText != null) splitQuote(newBody).second.ifEmpty { newBody } else newBody
+        if (isPinCommand(text)) return true // правкой не закрепляют
         db.messages().updateBody(m.id, text)
         onMain { updateInList(peer, m.id) { it.copy(text = text, edited = true) } }
         refreshChatPreview(peer)
@@ -1673,7 +1697,7 @@ object Xmpp {
         if (base.request && m.outgoing) base = base.copy(request = false)
         if (!m.outgoing && base.archived && !base.muted && m.timestamp > quietBefore) base = base.copy(archived = false)
         val onScreen = windowActive && openChat == peer
-        val countUnread = !m.outgoing && !onScreen && notify
+        val countUnread = !m.outgoing && !onScreen && notify && !m.isPinNote
         var updated = base.copy(unread = if (m.outgoing && m.timestamp >= base.sortKey) 0 else if (countUnread) base.unread + 1 else base.unread)
         if (m.timestamp >= base.sortKey) {
             updated = updated.copy(
@@ -1694,8 +1718,8 @@ object Xmpp {
         // упоминание по имени слышно и в группе без звука
         val mention = updated.isGroup && !m.outgoing && mentionsMe(peer, m.text)
         if (countUnread && (!updated.muted || mention) && AppSettings.notifications) {
-            if (AppSettings.notificationText && !Lock.on) onNotify?.invoke(updated.contact.name, chatPreview(m, updated.isGroup, updated.contact.name), peer)
-            else onNotify?.invoke("Yarthorn", t("Новое сообщение"), peer)
+            if (AppSettings.notificationText && !Lock.on) onNotify?.invoke(updated.contact.name, chatPreview(m, updated.isGroup, updated.contact.name), peer, m.silent)
+            else onNotify?.invoke("Yarthorn", t("Новое сообщение"), peer, m.silent)
         }
     }
 
@@ -1703,6 +1727,7 @@ object Xmpp {
     val selfName: String get() = myName.ifBlank { myJid.substringBefore('@') }
 
     private fun chatPreview(m: Message, group: Boolean, peerName: String): String {
+        if (m.isPinNote) return pinNoteText(m, m.sender ?: peerName)
         val p = m.preview.replace('\n', ' ')
         // «/me ушёл» (XEP-0245): имя уже внутри текста
         if (m.file == null && !m.isCall && isMeCommand(p)) return meText(p, if (m.outgoing) selfName else m.sender ?: peerName)
@@ -1991,9 +2016,39 @@ object Xmpp {
 
     private val MainThread get() = kotlinx.coroutines.Dispatchers.Main
 
+    /** Закрепить или открепить. В личном чате - у обоих и на всех устройствах, в группе для всех - только владелец и админы. */
     fun pinMessage(chatId: String, m: Message, pin: Boolean) {
-        updateInList(chatId, m.id) { it.copy(pinned = pin) }
-        io.launch { db.messages().setPinned(m.id, pin) }
+        val c = chat(chatId)
+        // нет ссылки на сообщение или писать сюда нельзя - только у себя
+        val shared = m.stanzaId != null && c?.request != true && chatId !in Blocked
+        if (shared && (!isGroup(chatId) || canPin(myAffiliation(chatId)))) return post(chatId, if (pin) PIN else UNPIN, m, silent = true).also { setPinned(chatId, m.id, pin) }
+        setPinned(chatId, m.id, pin)
+        if (pin && isGroup(chatId)) showToast(t("Закреплено только у вас: для всех закрепляют владелец и админы"))
+    }
+
+    private fun setPinned(chatId: String, id: Long, pin: Boolean) {
+        updateInList(chatId, id) { it.copy(pinned = pin) }
+        io.launch { db.messages().setPinned(id, pin) }
+    }
+
+    private fun myAffiliation(room: String): String? =
+        groupMembers[room]?.let { l -> (l.firstOrNull { it.jid == myJid } ?: l.firstOrNull { it.jid == null && it.nick == myNick(room) })?.affiliation }
+
+    /** Можно ли верить «!pin» из группы: смотрим права того, кто прислал. Список прав после входа приходит не сразу. */
+    private suspend fun pinAllowed(room: String, nick: String?, msg: StanzaMessage): Boolean {
+        repeat(20) { if (groupAffiliates[room] == null) delay(500) }
+        val jid = Regex("""<item\b[^>]*\bjid=['"]([^'"/]+)""").find(msg.toXML().toString())?.groupValues?.get(1)
+        val aff = if (jid != null) groupAffiliates[room]?.firstOrNull { it.jid == jid }?.affiliation
+        else withContext(Dispatchers.Main) { groupMembers[room]?.firstOrNull { it.nick == nick }?.affiliation }
+        return canPin(aff)
+    }
+
+    /** Пришло «!pin» или «!unpin»: решает последняя команда, а не порядок, в котором они дошли. */
+    private suspend fun applyPin(chatId: String, stanzaId: String) {
+        val target = db.messages().byStanza(chatId, stanzaId) ?: return
+        val pin = db.messages().lastPin(chatId, stanzaId) == PIN
+        db.messages().setPinned(target.id, pin)
+        onMain { updateInList(chatId, target.id) { it.copy(pinned = pin) } }
     }
 
     /** Поиск по всем перепискам. SQLite не умеет искать кириллицу без учёта регистра, поэтому сравниваем сами. */
@@ -2087,7 +2142,7 @@ object Xmpp {
 
     /** О запросе говорим один раз и без текста: его пишет незнакомый. */
     private fun notifyRequest(c: Chat) {
-        if (AppSettings.notifications) onNotify?.invoke(t(if (c.isGroup) "Приглашение в группу" else "Запрос на переписку"), if (Lock.on) "" else c.id, c.id)
+        if (AppSettings.notifications) onNotify?.invoke(t(if (c.isGroup) "Приглашение в группу" else "Запрос на переписку"), if (Lock.on) "" else c.id, c.id, false)
     }
 
     private fun addRequest(c: Chat) {
@@ -3019,13 +3074,13 @@ object Xmpp {
     private fun Message.toEntity(chatJid: String) = MessageEntity(
         id, chatJid, text, timestamp, outgoing, status.ordinal, stanzaId, replyText, replyOutgoing, edited, pinned = pinned,
         fileUrl = file?.url, fileName = file?.name, fileSize = file?.size, fileMime = file?.mime, localPath = file?.localPath,
-        duration = file?.duration, encrypted = encrypted, isCall = isCall, reactions = encodeReactions(reactions), sender = sender, replyId = replyId, missed = missed, readAt = readAt,
+        duration = file?.duration, encrypted = encrypted, isCall = isCall, reactions = encodeReactions(reactions), sender = sender, replyId = replyId, missed = missed, readAt = readAt, silent = silent,
     )
 
     private fun MessageEntity.toModel() = Message(
         id, body, timestamp, outgoing, MessageStatus.entries[status], stanzaId, replyText, replyOutgoing, edited, pinned,
         file = fileName?.let { Attachment(fileUrl, it, fileSize ?: 0, fileMime ?: "application/octet-stream", localPath, duration ?: 0) },
-        encrypted = encrypted, isCall = isCall, reactions = decodeReactions(reactions), sender = sender, replyId = replyId, missed = missed, readAt = readAt,
+        encrypted = encrypted, isCall = isCall, reactions = decodeReactions(reactions), sender = sender, replyId = replyId, missed = missed, readAt = readAt, silent = silent,
     )
 
     private fun splitQuote(body: String): Pair<String?, String> {
